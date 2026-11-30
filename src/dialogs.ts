@@ -191,6 +191,30 @@ export function settingsDialog(status: Status, onLogout: () => void) {
         h('option', { value: v, selected: v === s.clipboardSeconds }, v === 0 ? 'Never' : v < 60 ? `${v} seconds` : `${v / 60} minute${v > 60 ? 's' : ''}`),
       ),
     );
+    // Applies at once: turning it on shows a system dialog
+    const quickBox = h('input', { type: 'checkbox', checked: status.quickUnlock });
+    const quickLabel = h('span');
+    const quick = h('div', { class: 'field hidden' }, h('label', { class: 'check' }, quickBox, quickLabel));
+    api.quickUnlockName().then((name) => {
+      // Stays available to turn off if the computer can no longer do it
+      if (!name && !status.quickUnlock) return;
+      quickLabel.textContent = `Unlock with ${name ?? 'Windows Hello or Touch ID'}`;
+      quick.classList.remove('hidden');
+    });
+    quickBox.addEventListener('change', async () => {
+      const on = quickBox.checked;
+      quickBox.disabled = true;
+      try {
+        await (on ? api.enableQuickUnlock() : api.disableQuickUnlock());
+        status.quickUnlock = on;
+        toast(on ? 'Quick unlock turned on' : 'Quick unlock turned off');
+      } catch (e) {
+        quickBox.checked = !on;
+        toast(errText(e), 'error');
+      } finally {
+        quickBox.disabled = false;
+      }
+    });
     const save = h('button', { type: 'button', class: 'primary' }, 'Save');
     save.addEventListener('click', () =>
       busy(save, 'Saving…', async () => {
@@ -205,6 +229,7 @@ export function settingsDialog(status: Status, onLogout: () => void) {
     return [
       h('div', { class: 'field' }, h('label', { for: 'lock-min' }, 'Lock after inactivity'), lock),
       h('div', { class: 'field' }, h('label', { for: 'clip-sec' }, 'Clear clipboard after'), clip),
+      quick,
       h(
         'div',
         { class: 'account-box' },

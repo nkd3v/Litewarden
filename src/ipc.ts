@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
 export type Settings = { lockMinutes: number; clipboardSeconds: number };
@@ -7,6 +7,8 @@ export type Status = {
   email?: string;
   server?: string;
   settings: Settings;
+  /** Windows Hello or Touch ID is turned on for this account. */
+  quickUnlock: boolean;
 };
 export type LoginRequest = {
   server: string;
@@ -20,6 +22,17 @@ export type LoginOutcome =
   | { status: 'twoFactor'; providers: number[] }
   | { status: 'newDevice' }
   | { status: 'masterPassword'; email: string };
+export type PhoneProgress =
+  /** A QR code of `size` × `size` modules, row by row; `1` is dark. */
+  | { stage: 'scan'; url: string; size: number; modules: string }
+  | { stage: 'connecting' }
+  | { stage: 'confirm' };
+
+export type SyncProgress =
+  | { stage: 'requesting' }
+  /** Bytes received, of `total` if the server says. */
+  | { stage: 'downloading'; received: number; total: number | null }
+  | { stage: 'decrypting'; done: number; total: number };
 
 export type ItemSummary = {
   id: string;
@@ -95,11 +108,27 @@ export const api = {
   sendTwoFactorEmail: () => invoke<void>('send_two_factor_email'),
   passkeyAvailable: () => invoke<boolean>('passkey_available'),
   loginPasskey: (server: string) => invoke<LoginOutcome>('login_passkey', { server }),
+  passkeyPhoneAvailable: () => invoke<boolean>('passkey_phone_available'),
+  loginPasskeyPhone: (server: string, onProgress: (p: PhoneProgress) => void) => {
+    const progress = new Channel<PhoneProgress>();
+    progress.onmessage = onProgress;
+    return invoke<LoginOutcome>('login_passkey_phone', { server, progress });
+  },
+  cancelPasskeyPhone: () => invoke<void>('cancel_passkey_phone'),
   loginPasskeyPassword: (password: string) => invoke<void>('login_passkey_password', { password }),
   unlock: (password: string) => invoke<void>('unlock', { password }),
+  /** "Windows Hello" or "Touch ID", if this computer can do it. */
+  quickUnlockName: () => invoke<string | null>('quick_unlock_name'),
+  enableQuickUnlock: () => invoke<void>('enable_quick_unlock'),
+  disableQuickUnlock: () => invoke<void>('disable_quick_unlock'),
+  quickUnlock: () => invoke<void>('quick_unlock'),
   lock: () => invoke<void>('lock'),
   logout: () => invoke<void>('logout'),
-  sync: () => invoke<VaultView>('sync'),
+  sync: (onProgress: (p: SyncProgress) => void) => {
+    const progress = new Channel<SyncProgress>();
+    progress.onmessage = onProgress;
+    return invoke<VaultView>('sync', { progress });
+  },
   vaultView: () => invoke<VaultView>('vault_view'),
   itemDetail: (id: string) => invoke<ItemDetail>('item_detail', { id }),
   revealField: (id: string, field: string) => invoke<string>('reveal_field', { id, field }),

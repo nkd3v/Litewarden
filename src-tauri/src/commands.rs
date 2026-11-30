@@ -1,35 +1,50 @@
 //! Tauri IPC commands. Thin wrappers around [`Vault`] plus clipboard handling.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use tauri::ipc::Channel;
 use tauri::{AppHandle, State, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::crypto::sha256_b64;
 use crate::error::{Error, Result};
 use crate::generator::{self, PasswordOptions};
 use crate::models::{EditItem, ItemDetail, VaultView};
+use crate::passkey::hybrid::{self, Bluetooth, PhoneAuthenticator, Progress};
 use crate::passkey::{self, PlatformAuthenticator};
+use crate::quick_unlock::{Protector, SystemProtector};
 use crate::totp::TotpCode;
 use crate::util::now_secs;
-use crate::vault::{LoginOutcome, LoginRequest, Settings, Status, Vault};
+use crate::vault::{self, LoginOutcome, LoginRequest, Settings, Status, SyncProgress, Vault};
 
 pub struct AppState {
     pub vault: tokio::sync::Mutex<Vault>,
     pub clip: Arc<Clip>,
     pub last_activity: AtomicU64,
+    /// Cancels the phone login in progress.
+    phone_login: Mutex<Option<watch::Sender<bool>>>,
 }
 
 impl AppState {
     pub fn new(vault: Vault) -> Self {
-        AppState { vault: tokio::sync::Mutex::new(vault), clip: Arc::new(Clip::default()), last_activity: AtomicU64::new(now_secs()) }
+        AppState {
+            vault: tokio::sync::Mutex::new(vault),
+            clip: Arc::new(Clip::default()),
+            last_activity: AtomicU64::new(now_secs()),
+            phone_login: Mutex::default(),
+        }
     }
 
     fn touch(&self) {
         self.last_activity.store(now_secs(), Ordering::Relaxed);
+    }
+
+    fn phone_login(&self) -> MutexGuard<'_, Option<watch::Sender<bool>>> {
+        self.phone_login.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -97,6 +112,9 @@ type S<'a> = State<'a, AppState>;
 
 #[tauri::command]
 pub async fn status(st: S<'_>) -> Result<Status> {
+    // The UI asks this when it starts over, for example after a reload. A phone
+    // login it no longer shows must not keep the vault busy.
+    st.phone_login().take();
     Ok(st.vault.lock().await.status())
 }
 
@@ -136,6 +154,33 @@ pub async fn login_passkey(window: WebviewWindow, st: S<'_>, server: String) -> 
 }
 
 #[tauri::command]
+pub fn passkey_phone_available() -> bool {
+    hybrid::available()
+}
+
+/// Log in with a passkey on a phone. `progress` receives the QR code to show,
+/// then what the phone is doing.
+#[tauri::command]
+pub async fn login_passkey_phone(st: S<'_>, server: String, progress: Channel<Progress>) -> Result<LoginOutcome> {
+    st.touch();
+    let (cancel, cancelled) = watch::channel(false);
+    // Dropping the sender of an earlier attempt cancels it
+    *st.phone_login() = Some(cancel);
+    let authenticator = PhoneAuthenticator::new(Bluetooth, cancelled, move |p| {
+        let _ = progress.send(p);
+    });
+    st.vault.lock().await.login_passkey(&server, authenticator).await
+}
+
+/// Does not wait for the vault, which a pending phone login holds.
+#[tauri::command]
+pub fn cancel_passkey_phone(st: S<'_>) {
+    if let Some(cancel) = st.phone_login().take() {
+        let _ = cancel.send(true);
+    }
+}
+
+#[tauri::command]
 pub async fn login_passkey_password(st: S<'_>, password: String) -> Result<()> {
     let password = Zeroizing::new(password);
     st.touch();
@@ -149,6 +194,56 @@ pub async fn unlock(st: S<'_>, password: String) -> Result<()> {
     st.vault.lock().await.unlock(&password).await
 }
 
+/// Runs a call that may wait on a system dialog away from the async threads.
+async fn system<T: Send + 'static>(f: impl FnOnce(SystemProtector) -> T + Send + 'static) -> Result<T> {
+    tauri::async_runtime::spawn_blocking(move || f(SystemProtector)).await.map_err(|e| Error::msg(e.to_string()))
+}
+
+/// "Windows Hello" or "Touch ID", if this computer can do it.
+#[tauri::command]
+pub async fn quick_unlock_name() -> Result<Option<&'static str>> {
+    system(|p| p.name()).await
+}
+
+#[tauri::command]
+pub async fn enable_quick_unlock(st: S<'_>) -> Result<()> {
+    st.touch();
+    let (id, key) = {
+        let v = st.vault.lock().await;
+        (v.device_id().to_string(), v.user_key_bytes()?)
+    };
+    let (key, stored) = system(move |p| {
+        let stored = p.protect(&id, &key);
+        (key, stored)
+    })
+    .await?;
+    st.touch();
+    st.vault.lock().await.enable_quick_unlock(&key, stored?)
+}
+
+#[tauri::command]
+pub async fn disable_quick_unlock(st: S<'_>) -> Result<()> {
+    st.touch();
+    let id = {
+        let mut v = st.vault.lock().await;
+        v.disable_quick_unlock()?;
+        v.device_id().to_string()
+    };
+    system(move |p| p.remove(&id)).await
+}
+
+#[tauri::command]
+pub async fn quick_unlock(st: S<'_>) -> Result<()> {
+    st.touch();
+    let (id, stored) = {
+        let v = st.vault.lock().await;
+        (v.device_id().to_string(), v.quick_unlock_data()?)
+    };
+    let key = system(move |p| p.unprotect(&id, &stored)).await??;
+    st.touch();
+    st.vault.lock().await.unlock_with_user_key(&key)
+}
+
 #[tauri::command]
 pub async fn lock(st: S<'_>) -> Result<()> {
     st.vault.lock().await.lock();
@@ -157,13 +252,25 @@ pub async fn lock(st: S<'_>) -> Result<()> {
 
 #[tauri::command]
 pub async fn logout(st: S<'_>) -> Result<()> {
-    st.vault.lock().await.logout()
+    let id = {
+        let mut v = st.vault.lock().await;
+        let enabled = v.status().quick_unlock;
+        v.logout()?;
+        enabled.then(|| v.device_id().to_string())
+    };
+    if let Some(id) = id {
+        system(move |p| p.remove(&id)).await?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn sync(st: S<'_>) -> Result<VaultView> {
+pub async fn sync(st: S<'_>, progress: Channel<SyncProgress>) -> Result<VaultView> {
     st.touch();
-    st.vault.lock().await.sync().await
+    let mut report = move |p| {
+        let _ = progress.send(p);
+    };
+    vault::sync_shared(&st.vault, &mut report).await
 }
 
 #[tauri::command]

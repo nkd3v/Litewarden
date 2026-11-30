@@ -5,6 +5,7 @@ pub mod error;
 pub mod generator;
 pub mod models;
 pub mod passkey;
+pub mod quick_unlock;
 pub mod totp;
 pub mod util;
 pub mod vault;
@@ -52,7 +53,14 @@ pub fn run() {
             commands::passkey_available,
             commands::login_passkey,
             commands::login_passkey_password,
+            commands::passkey_phone_available,
+            commands::login_passkey_phone,
+            commands::cancel_passkey_phone,
             commands::unlock,
+            commands::quick_unlock_name,
+            commands::enable_quick_unlock,
+            commands::disable_quick_unlock,
+            commands::quick_unlock,
             commands::lock,
             commands::logout,
             commands::sync,

@@ -9,6 +9,7 @@ type Item = ItemSummary & { fields: Record<string, string>; notes?: string; revi
 const now = () => new Date().toISOString();
 let state: Status['state'] = 'loggedOut';
 const settings = { lockMinutes: 15, clipboardSeconds: 30 };
+let quickUnlock = false;
 const folders = [
   { id: 'f-work', name: 'Work' },
   { id: 'f-home', name: 'Personal' },
@@ -65,13 +66,17 @@ const find = (id: string) => {
 const guard = (it: Item) => {
   if (it.reprompt && !unlockedReprompt.has(it.id)) throw 'Master password re-prompt required';
 };
+/** Like the real vault, empty from login until the first sync. */
+let synced = false;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+let cancelPhone = () => {};
 
 export async function installMock() {
   mockIPC(async (cmd, args: any) => {
     switch (cmd) {
       case 'status':
-        return { state, email: 'alice@example.com', server: 'https://vault.bitwarden.com', settings };
+        return { state, email: 'alice@example.com', server: 'https://vault.bitwarden.com', settings, quickUnlock };
       case 'login':
         await wait(400);
         if (!args.request.password) throw 'Email and master password are required';
@@ -90,6 +95,29 @@ export async function installMock() {
       case 'login_passkey':
         await wait(600);
         return { status: 'masterPassword', email: 'alice@example.com' };
+      case 'passkey_phone_available':
+        return true;
+      case 'login_passkey_phone': {
+        // A stand-in pattern, not a scannable code
+        const size = 41;
+        const modules = Array.from({ length: size * size }, (_, i) => ((i * 7 + (i % size) * (i % 13)) % 5 < 2 ? '1' : '0')).join('');
+        let cancel!: () => void;
+        const cancelled = new Promise<never>((_, reject) => (cancel = () => reject('Passkey login was cancelled')));
+        cancelPhone = cancel;
+        const step = (ms: number) => Promise.race([wait(ms), cancelled]);
+        await step(300);
+        args.progress.onmessage({ stage: 'scan', url: 'FIDO:/0', size, modules });
+        await step(6000);
+        args.progress.onmessage({ stage: 'connecting' });
+        await step(1500);
+        args.progress.onmessage({ stage: 'confirm' });
+        await step(2000);
+        state = 'unlocked';
+        return { status: 'success' };
+      }
+      case 'cancel_passkey_phone':
+        cancelPhone();
+        return null;
       case 'login_passkey_password':
         await wait(300);
         if (args.password !== 'password') throw 'Invalid master password';
@@ -100,18 +128,43 @@ export async function installMock() {
         if (args.password !== 'password') throw 'Invalid master password';
         state = 'unlocked';
         return null;
+      case 'quick_unlock_name':
+        return 'Windows Hello';
+      case 'enable_quick_unlock':
+      case 'disable_quick_unlock':
+        await wait(300);
+        quickUnlock = cmd === 'enable_quick_unlock';
+        return null;
+      case 'quick_unlock':
+        await wait(300);
+        state = 'unlocked';
+        return null;
       case 'lock':
         state = 'locked';
         unlockedReprompt.clear();
         return null;
       case 'logout':
+        synced = false;
+        quickUnlock = false;
         state = 'loggedOut';
         return null;
-      case 'sync':
+      case 'sync': {
+        const send = (p: object) => args.progress.onmessage(p);
+        send({ stage: 'requesting' });
         await wait(500);
+        for (let i = 0; i <= 4; i++) {
+          send({ stage: 'downloading', received: i * 360_000, total: 1_440_000 });
+          await wait(150);
+        }
+        for (let i = 0; i <= 4; i++) {
+          send({ stage: 'decrypting', done: Math.round((items.length * i) / 4), total: items.length });
+          await wait(150);
+        }
+        synced = true;
         return viewOf();
+      }
       case 'vault_view':
-        return viewOf();
+        return synced ? viewOf() : { items: [], folders: [], organizations: [], lastSync: 0 };
       case 'item_detail': {
         const it = find(args.id);
         const d: ItemDetail = {

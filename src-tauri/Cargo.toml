@@ -21,10 +21,14 @@ arboard = { version = "3.7.0", default-features = false }
 argon2 = "0.5"
 base64 = "0.23.1"
 cbc = { version = "0.1", features = ["alloc"] }
+ciborium = "0.2"
 data-encoding = "2.11.1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 hkdf = "0.12"
 hmac = "0.12"
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "std"] }
 pbkdf2 = "0.12"
+qrcode = { version = "0.14", default-features = false }
 rand = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "native-tls", "system-proxy"] }
 rsa = { version = "0.9", features = ["sha2"] }
@@ -32,20 +36,35 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.10"
 sha2 = "0.10"
+# Its default features can't be trimmed: it only compiles with them on
+snow = { version = "0.10", features = ["use-p256"] }
 tauri = { version = "2.11.6", features = [] }
 tauri-plugin-opener = "2.5.5"
 thiserror = "2.0.21"
-tokio = { version = "1.53.3", features = ["rt", "sync", "time"] }
+tokio = { version = "1.53.3", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "native-tls"] }
 url = "2.5.9"
 uuid = { version = "1.20.0", features = ["v4"] }
 zeroize = "1.8.2"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Foundation_Collections",
+    "Security_Credentials",
+    "Storage_Streams",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Networking_WindowsWebServices",
     "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+security-framework = { version = "3.7", features = ["OSX_10_15"] }
 
 [dev-dependencies]
 tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread"] }

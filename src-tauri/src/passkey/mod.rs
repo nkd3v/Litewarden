@@ -3,7 +3,8 @@
 //! extension it can also unwrap the vault key, so no master password is needed.
 //!
 //! The webview cannot do this itself because its origin is not the vault's, so
-//! the assertion is made with the operating system's native API.
+//! the assertion is made with the operating system's native API, or by a phone
+//! over the hybrid transport.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
@@ -13,6 +14,8 @@ use zeroize::Zeroizing;
 use crate::crypto::{self, SymKey};
 use crate::error::{Error, Result};
 use crate::util::ci;
+
+pub mod hybrid;
 
 #[cfg(windows)]
 mod windows;

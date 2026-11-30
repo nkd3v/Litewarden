@@ -6,7 +6,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum Error {
     #[error("{0}")]
     Msg(String),
-    #[error("Network error: {0}")]
+    #[error("Network error: {}", with_causes(.0))]
     Http(#[from] reqwest::Error),
     #[error("Unexpected data: {0}")]
     Json(#[from] serde_json::Error),
@@ -26,6 +26,18 @@ pub enum Error {
     SessionExpired,
     #[error("Master password re-prompt required")]
     RepromptRequired,
+}
+
+/// reqwest only says what it was doing ("error decoding response body"); why it
+/// failed (timed out, connection reset…) is in the error's sources.
+fn with_causes(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        text = format!("{text}: {cause}");
+        source = cause.source();
+    }
+    text
 }
 
 impl Error {

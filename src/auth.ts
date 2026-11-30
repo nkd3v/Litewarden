@@ -59,6 +59,7 @@ export function renderLogin(root: HTMLElement, done: () => void) {
   );
   const submit = h('button', { class: 'primary block', type: 'submit' }, 'Log in');
   const passkey = h('button', { class: 'block passkey hidden', type: 'button' }, 'Log in with passkey');
+  const phone = h('button', { class: 'block passkey hidden', type: 'button' }, 'Use a passkey on your phone');
   const err = h('p', { class: 'error', role: 'alert' });
   const server = () => (region.value === 'custom' ? serverUrl.value.trim() : region.value);
 
@@ -74,19 +75,31 @@ export function renderLogin(root: HTMLElement, done: () => void) {
     err,
     submit,
     passkey,
+    phone,
   );
+  const show = () => clear(root, h('main', { class: 'center' }, form));
 
   api.passkeyAvailable().then(
     (ok) => passkey.classList.toggle('hidden', !ok),
     () => {},
   );
-  passkey.addEventListener('click', () => {
+  api.passkeyPhoneAvailable().then(
+    (ok) => phone.classList.toggle('hidden', !ok),
+    () => {},
+  );
+  const hasServer = () => {
     err.textContent = '';
-    if (!server()) {
-      err.textContent = 'Enter the server URL';
-      return serverUrl.focus();
-    }
-    submit.disabled = true;
+    if (server()) return true;
+    err.textContent = 'Enter the server URL';
+    serverUrl.focus();
+    return false;
+  };
+  phone.addEventListener('click', () => {
+    if (hasServer()) renderPhonePasskey(root, server(), (o) => handle(o), show);
+  });
+  passkey.addEventListener('click', () => {
+    if (!hasServer()) return;
+    submit.disabled = phone.disabled = true;
     busy(passkey, 'Waiting for passkey…', async () => {
       try {
         const outcome = await api.loginPasskey(server());
@@ -95,7 +108,7 @@ export function renderLogin(root: HTMLElement, done: () => void) {
       } catch (ex) {
         err.textContent = errText(ex);
       } finally {
-        submit.disabled = false;
+        submit.disabled = phone.disabled = false;
       }
     });
   });
@@ -103,7 +116,7 @@ export function renderLogin(root: HTMLElement, done: () => void) {
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     err.textContent = '';
-    passkey.disabled = true;
+    passkey.disabled = phone.disabled = true;
     busy(submit, 'Logging in…', async () => {
       try {
         const outcome = await api.login({
@@ -118,7 +131,7 @@ export function renderLogin(root: HTMLElement, done: () => void) {
       } catch (ex) {
         err.textContent = errText(ex);
       } finally {
-        passkey.disabled = false;
+        passkey.disabled = phone.disabled = false;
       }
     });
   });
@@ -131,8 +144,77 @@ export function renderLogin(root: HTMLElement, done: () => void) {
     renderNewDevice(root, handle, back);
   };
 
-  clear(root, h('main', { class: 'center' }, form));
+  show();
   email.focus();
+}
+
+function qrImage(size: number, modules: string) {
+  const el = (tag: string, attributes: Record<string, string>) => {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attributes)) node.setAttribute(k, v);
+    return node;
+  };
+  // Scanners need dark modules on a light background with a margin of four modules, in both themes.
+  const width = size + 8;
+  let path = '';
+  for (let i = 0; i < modules.length; i++) {
+    if (modules[i] === '1') path += `M${i % size} ${Math.floor(i / size)}h1v1h-1z`;
+  }
+  const svg = el('svg', { viewBox: `-4 -4 ${width} ${width}`, role: 'img', 'aria-label': 'QR code to scan with your phone', 'shape-rendering': 'crispEdges' });
+  svg.append(el('rect', { x: '-4', y: '-4', width: String(width), height: String(width), fill: '#fff' }), el('path', { d: path, fill: '#000' }));
+  return svg;
+}
+
+/** Log in with a passkey on a phone, which scans a QR code shown here. */
+function renderPhonePasskey(root: HTMLElement, server: string, handle: (o: LoginOutcome) => void, back: () => void) {
+  const qr = h('div', { class: 'qr' });
+  const info = h('p', { class: 'muted center-text', 'aria-live': 'polite' });
+  const err = h('p', { class: 'error center-text', role: 'alert' });
+  const retry = h('button', { class: 'primary block', type: 'button' }, 'Try again');
+  const leave = h('button', { type: 'button', class: 'link' });
+  let waiting = false;
+  let cancelled = false;
+
+  const attempt = async () => {
+    waiting = true;
+    err.textContent = '';
+    info.textContent = 'Contacting the server…';
+    retry.classList.add('hidden');
+    qr.classList.add('hidden');
+    leave.textContent = 'Cancel';
+    try {
+      const outcome = await api.loginPasskeyPhone(server, (p) => {
+        qr.classList.toggle('hidden', p.stage !== 'scan');
+        if (p.stage === 'scan') {
+          clear(qr, qrImage(p.size, p.modules));
+          info.textContent = 'Scan this code with your phone’s camera. Turn on Bluetooth on this computer and the phone; both need internet access.';
+        } else {
+          info.textContent = p.stage === 'connecting' ? 'Phone found. Connecting…' : 'Confirm the login on your phone.';
+        }
+      });
+      handle(outcome);
+    } catch (ex) {
+      if (cancelled) return back();
+      qr.classList.add('hidden');
+      info.textContent = '';
+      err.textContent = errText(ex);
+      retry.classList.remove('hidden');
+      leave.textContent = 'Back';
+    } finally {
+      waiting = false;
+    }
+  };
+
+  retry.addEventListener('click', attempt);
+  leave.addEventListener('click', () => {
+    if (!waiting) return back();
+    // Leave once the backend has given up, so that a login finishing right now is not lost
+    cancelled = true;
+    leave.disabled = true;
+    api.cancelPasskeyPhone();
+  });
+  clear(root, h('main', { class: 'center' }, h('div', { class: 'card auth' }, brand('Passkey on your phone'), qr, info, err, retry, leave)));
+  attempt();
 }
 
 function renderTwoFactor(root: HTMLElement, providers: number[], handle: (o: LoginOutcome) => void, back: () => void) {
@@ -244,6 +326,7 @@ export function renderLock(root: HTMLElement, status: Status, done: () => void, 
       return status.server ?? '';
     }
   })();
+  const quick = h('button', { type: 'button', class: 'block passkey hidden' });
   const form = h(
     'form',
     { class: 'card auth' },
@@ -252,6 +335,7 @@ export function renderLock(root: HTMLElement, status: Status, done: () => void, 
     h('div', { class: 'field' }, h('label', { for: 'password' }, 'Master password'), pw.wrap),
     err,
     submit,
+    quick,
     h(
       'button',
       {
@@ -283,4 +367,24 @@ export function renderLock(root: HTMLElement, status: Status, done: () => void, 
   });
   clear(root, h('main', { class: 'center' }, form));
   pw.input.focus();
+
+  if (!status.quickUnlock) return;
+  quick.addEventListener('click', () => {
+    err.textContent = '';
+    busy(quick, quick.textContent + '…', async () => {
+      try {
+        await api.quickUnlock();
+        done();
+      } catch (ex) {
+        err.textContent = errText(ex);
+      }
+    });
+  });
+  api.quickUnlockName().then((name) => {
+    if (!name) return;
+    quick.textContent = `Unlock with ${name}`;
+    quick.classList.remove('hidden');
+    // Enter then goes straight to the PIN or fingerprint, unless a password is being typed
+    if (!pw.input.value) quick.focus();
+  });
 }

@@ -15,6 +15,10 @@ use crate::util::ci;
 const CLIENT_ID: &str = "desktop";
 const CLIENT_VERSION: &str = "2025.11.0";
 const DEVICE_NAME: &str = "Litewarden";
+/// How long a connection may deliver nothing.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// A large vault on a slow connection takes far longer than other requests.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Urls {
@@ -76,6 +80,7 @@ fn client() -> &'static reqwest::Client {
             .default_headers(h)
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
+            .read_timeout(STALL_TIMEOUT)
             .build()
             .expect("HTTP client")
     })
@@ -258,8 +263,28 @@ impl Api {
         json_or_err(req.send().await?).await
     }
 
-    pub async fn sync(&self, token: &str) -> Result<Value> {
-        self.call(Method::GET, "/sync?excludeDomains=true", token, None).await
+    /// GET /sync. `progress` receives the bytes received so far and the size of
+    /// the response, if the server says it.
+    pub async fn sync(&self, token: &str, progress: &mut (dyn FnMut(u64, Option<u64>) + Send)) -> Result<Value> {
+        let req = self.authed(Method::GET, "/sync?excludeDomains=true", token).timeout(SYNC_TIMEOUT);
+        let mut resp = req.send().await?;
+        if !resp.status().is_success() {
+            return Err(error_from(resp).await);
+        }
+        let total = resp.content_length();
+        let mut body = Vec::new();
+        let mut reported = 0;
+        progress(0, total);
+        while let Some(chunk) = resp.chunk().await? {
+            body.extend_from_slice(&chunk);
+            // Chunks are small and many; don't flood the UI
+            if body.len() - reported >= 32 * 1024 {
+                reported = body.len();
+                progress(reported as u64, total);
+            }
+        }
+        progress(body.len() as u64, total);
+        Ok(serde_json::from_slice(&body)?)
     }
 }
 

@@ -8,7 +8,7 @@ Litewarden is an independent alternative to the official [Bitwarden desktop clie
 
 - Log in to bitwarden.com, bitwarden.eu or any self-hosted Bitwarden/Vaultwarden server
 - Master password login with PBKDF2-SHA256 or Argon2id, plus personal API key login
-- Log in with a passkey (Windows only); see [Passkey login](#passkey-login)
+- Log in with a passkey from Windows Hello, a security key or your phone via QR code (Windows only); see [Passkey login](#passkey-login)
 - Two-step login: authenticator app, email and YubiKey OTP, with "remember this device"; new-device email verification
 - Offline unlock from an encrypted local cache, auto-lock after inactivity, lock with Ctrl+L
 - Browse logins, cards, identities, secure notes and SSH keys; filter by type, folder, organization, favorites and trash
@@ -37,10 +37,29 @@ Litewarden is an independent alternative to the official [Bitwarden desktop clie
 
 **Log in with passkey** on the login screen uses a passkey saved for login in your web vault (Settings → Security → Master password → Log in with passkey). Choose the server, click the button and confirm with Windows Hello or a security key. No email address or two-step code is needed.
 
+A passkey added under **Two-step login** is a different kind and is rejected here. Windows Hello generally keeps one passkey per account and website, so adding a login passkey on the same PC can replace a two-step one: keep another two-step method and your recovery code at hand.
+
 - **Server:** bitwarden.com, bitwarden.eu, Bitwarden self-hosted, or a Vaultwarden version that includes passkey login (merged upstream on 30 November 2026).
 - **Master password:** you are not asked for it if the passkey is set up for vault encryption *and* both Windows (WebAuthn API version 4 or later) and the authenticator support the PRF extension. Otherwise, including on Windows 10, the passkey logs you in and you enter your master password to decrypt the vault.
-- **Unlocking** a locked vault still uses the master password.
-- **macOS and Linux** don't show the button yet.
+- **Unlocking** a locked vault uses the master password, or [Windows Hello or Touch ID](#quick-unlock).
+- **macOS and Linux** don't show the buttons yet.
+
+### With your phone (QR code)
+
+**Use a passkey on your phone** shows a QR code, like a web browser does. Scan it with the camera of an Android phone (or an iPhone) that holds your login passkey, then confirm on the phone. It works on Windows 10 too, whose own passkey dialog has no QR code.
+
+- Bluetooth must be on, on both the computer and the phone. It only proves that the phone is nearby; nothing needs to be paired.
+- Both devices need internet access. The login travels through a relay run by Google (Android) or Apple (iPhone), end-to-end encrypted. The relay is reached directly, not through the system proxy.
+- The same rules as above apply to the master password, except that the Windows version doesn't matter: if the passkey is set up for vault encryption and the phone supports PRF, you are not asked for it.
+- The phone is not remembered; scan a new code each time.
+
+## Quick unlock
+
+Turn on **Unlock with Windows Hello** (or **Touch ID**) in Settings while the vault is unlocked. The lock screen then offers it next to the master password, also after restarting Litewarden. It is turned off by logging out, and items with master password re-prompt still ask for the password.
+
+- **Windows:** needs a Windows Hello PIN. The vault key is stored encrypted with a key derived from a Hello signature, so it cannot be read without your PIN, face or fingerprint. Another program running as you could ask Windows to show a Hello prompt for the same key: don't confirm prompts you did not expect.
+- **macOS:** needs Touch ID. The vault key is a data protection keychain item released only after a fingerprint check, and adding or removing a fingerprint invalidates it. This works only in a build signed with a keychain access group entitlement, not in unsigned or development builds.
+- **Linux:** not supported.
 
 ## Security model
 
@@ -70,7 +89,7 @@ pnpm build                          # the Rust crate embeds dist/
 cd src-tauri && cargo test          # crypto vectors, TOTP RFC 6238, generator, end-to-end mock-server flow
 ```
 
-`tests/flow.rs` runs the vault core against an in-process mock of the Bitwarden API. It covers login with 2FA, sync with token refresh, organization keys, re-prompt, edit with password history, create, trash, lock/unlock from cache, and a check that no secrets reach disk in plaintext.
+`tests/flow.rs` runs the vault core against an in-process mock of the Bitwarden API. It covers login with 2FA, sync with token refresh, organization keys, re-prompt, edit with password history, create, trash, lock/unlock from cache, and a check that no secrets reach disk in plaintext. `tests/phone.rs` runs the QR code login against a software phone and a local relay; `cargo test radio -- --ignored` checks that this computer's Bluetooth radio can listen.
 
 ### UI preview without a server
 
@@ -80,7 +99,7 @@ cd src-tauri && cargo test          # crypto vectors, TOTP RFC 6238, generator, 
 
 - Bitwarden's servers accept only their own client identifiers, so Litewarden identifies itself as the `desktop` client type and registers as a device named "Litewarden".
 - If bitwarden.com asks for a captcha, use API key login.
-- Not supported yet: SSO and key-connector accounts, FIDO2/WebAuthn and Duo two-step login, passkeys stored in vault items, passkey unlock, attachments, Sends, collection management, creating organization items, and the newer XChaCha20 (type 7) encryption.
+- Not supported yet: SSO and key-connector accounts, FIDO2/WebAuthn and Duo two-step login, passkeys stored in vault items, unlocking with a passkey, attachments, Sends, collection management, creating organization items, and the newer XChaCha20 (type 7) encryption.
 
 ## Contributing
 
@@ -107,8 +126,9 @@ src/                  TypeScript UI (no framework)
 src-tauri/src/
   crypto.rs           KDFs, EncString, RSA
   api.rs              Bitwarden REST client
-  passkey/            WebAuthn login: protocol, Windows API
+  passkey/            WebAuthn login: protocol, Windows API, phone via QR code (hybrid/)
   vault.rs            account state, login, sync, item operations (UI-independent)
+  quick_unlock/       unlock with Windows Hello or Touch ID
   commands.rs         Tauri commands, clipboard
   totp.rs generator.rs models.rs util.rs
 ```

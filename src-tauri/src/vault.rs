@@ -21,6 +21,8 @@ use crate::util::{camelize, ci, iso_now, now_secs};
 
 const STATE_FILE: &str = "state.json";
 const CACHE_FILE: &str = "cache.json";
+const PASSKEY_REJECTED: &str = "The server rejected this passkey. It must be added under \"Log in with passkey\" in the web vault; \
+    a passkey for two-step login does not work here.";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
@@ -50,6 +52,9 @@ struct Account {
     private_key: Option<String>,
     /// Tokens, encrypted with the user key so nothing usable is stored in plaintext.
     tokens: String,
+    /// The user key as protected by Windows Hello or Touch ID, if turned on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quick_unlock: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -69,6 +74,18 @@ struct Tokens {
     refresh: Option<String>,
     expiry: u64,
     api_key: Option<(String, String)>,
+}
+
+/// What a running sync is doing.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(tag = "stage", rename_all = "camelCase")]
+pub enum SyncProgress {
+    /// Waiting for the server, which may take a while to assemble a large vault.
+    Requesting,
+    /// Bytes received, of `total` if the server says.
+    Downloading { received: u64, total: Option<u64> },
+    /// Items decrypted so far.
+    Decrypting { done: usize, total: usize },
 }
 
 /// Encrypted sync data as returned by the server (only ids, dates and flags are plaintext).
@@ -91,6 +108,48 @@ struct Session {
     cache: Cache,
     summaries: Vec<ItemSummary>,
     reprompt_ok: HashSet<String>,
+    /// Tells this session from earlier ones.
+    id: u64,
+    /// Counts local changes to the cache.
+    edits: u64,
+}
+
+/// A sync that is being downloaded. It borrows nothing from the vault, which
+/// stays usable meanwhile.
+pub struct SyncRequest {
+    api: Api,
+    token: String,
+    session: u64,
+    edits: u64,
+}
+
+impl SyncRequest {
+    pub async fn download(&self, progress: &mut (dyn FnMut(SyncProgress) + Send)) -> Result<Value> {
+        self.api.sync(&self.token, &mut |received, total| progress(SyncProgress::Downloading { received, total })).await
+    }
+}
+
+/// Sync a shared vault, holding it only before and after the download, which
+/// can take minutes. Locking, settings and everything else must not wait for it.
+pub async fn sync_shared(vault: &tokio::sync::Mutex<Vault>, progress: &mut (dyn FnMut(SyncProgress) + Send)) -> Result<VaultView> {
+    let mut refresh = false;
+    // Again if the token was rejected, or items changed during the download
+    for _ in 0..3 {
+        progress(SyncProgress::Requesting);
+        let request = vault.lock().await.begin_sync(refresh).await?;
+        refresh = false;
+        let raw = match request.download(progress).await {
+            Err(Error::Unauthorized) => {
+                refresh = true;
+                continue;
+            }
+            r => r?,
+        };
+        if let Some(view) = vault.lock().await.finish_sync(request, raw, progress)? {
+            return Ok(view);
+        }
+    }
+    Err(Error::msg("The vault kept changing during the sync. Try again."))
 }
 
 struct Pending {
@@ -151,6 +210,8 @@ pub struct Status {
     pub email: Option<String>,
     pub server: Option<String>,
     pub settings: Settings,
+    /// Windows Hello or Touch ID is turned on for this account.
+    pub quick_unlock: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -180,6 +241,8 @@ pub struct Vault {
     pending: Option<Pending>,
     /// A passkey login that still needs the master password.
     pending_passkey: Option<Grant>,
+    /// Sessions opened so far.
+    sessions: u64,
 }
 
 async fn derive_key(password: &str, email: &str, kdf: Kdf) -> Result<Zeroizing<[u8; 32]>> {
@@ -213,6 +276,11 @@ impl Session {
     }
 
     fn rebuild(&mut self) {
+        self.rebuild_with(&mut |_, _| {});
+    }
+
+    /// `progress` receives the number of items decrypted and how many there are.
+    fn rebuild_with(&mut self, progress: &mut dyn FnMut(usize, usize)) {
         self.org_keys.clear();
         self.orgs.clear();
         if let Some(orgs) = self.cache.profile.get("organizations").and_then(Value::as_array) {
@@ -235,7 +303,16 @@ impl Session {
             })
             .collect();
         self.folders.sort_by_key(|f| f.name.to_lowercase());
-        let mut items: Vec<ItemSummary> = self.cache.ciphers.iter().map(|c| self.summarize(c)).collect();
+        let total = self.cache.ciphers.len();
+        let step = (total / 100).max(1);
+        progress(0, total);
+        let mut items = Vec::with_capacity(total);
+        for (i, c) in self.cache.ciphers.iter().enumerate() {
+            items.push(self.summarize(c));
+            if (i + 1) % step == 0 || i + 1 == total {
+                progress(i + 1, total);
+            }
+        }
         items.sort_by_cached_key(|i| i.name.to_lowercase());
         self.summaries = items;
     }
@@ -413,7 +490,7 @@ impl Vault {
         if fresh {
             state.device_id = uuid::Uuid::new_v4().to_string();
         }
-        let v = Vault { dir, state, session: None, pending: None, pending_passkey: None };
+        let v = Vault { dir, state, session: None, pending: None, pending_passkey: None, sessions: 0 };
         if fresh {
             v.save_state()?;
         }
@@ -481,6 +558,7 @@ impl Vault {
             email: acc.map(|a| a.email.clone()),
             server: acc.map(|a| a.server.clone()),
             settings: self.state.settings.clone(),
+            quick_unlock: acc.is_some_and(|a| a.quick_unlock.is_some()),
         }
     }
 
@@ -585,6 +663,7 @@ impl Vault {
             user_key: grant.enc_user_key,
             private_key: grant.private_key,
             tokens: crypto::encrypt_str(&serde_json::to_string(&grant.tokens)?, &user_key)?,
+            quick_unlock: None,
         });
         let _ = fs::remove_file(self.dir.join(CACHE_FILE));
         self.save_state()?;
@@ -614,7 +693,12 @@ impl Vault {
 
         let device = Device { id: &self.state.device_id };
         let form = Api::passkey_form(&device, &token, &passkey::device_response(&request, &assertion));
-        let TokenOutcome::Success(json) = api.token(form, None).await? else {
+        let outcome = api.token(form, None).await.map_err(|e| match e {
+            // All that Bitwarden and Vaultwarden say about a passkey they don't accept
+            Error::Msg(m) if m == "invalid_grant" || m.starts_with("Invalid credential") => Error::msg(PASSKEY_REJECTED),
+            e => e,
+        })?;
+        let TokenOutcome::Success(json) = outcome else {
             return Err(Error::msg("The server asked for further verification, which passkey login does not support"));
         };
         let access = str_of(&json, "access_token").ok_or_else(|| Error::msg("No access token returned"))?;
@@ -674,7 +758,10 @@ impl Vault {
             cache,
             summaries: vec![],
             reprompt_ok: HashSet::new(),
+            id: self.sessions,
+            edits: 0,
         };
+        self.sessions += 1;
         s.rebuild();
         self.session = Some(s);
     }
@@ -687,6 +774,60 @@ impl Vault {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let cache = self.load_cache();
+        self.open_session(user_key, tokens, cache);
+        Ok(())
+    }
+
+    // ---------- quick unlock ----------
+    // The system dialogs are shown by the caller, so that the vault is not held
+    // while the user looks at them.
+
+    /// Names this installation to the system's key store.
+    pub fn device_id(&self) -> &str {
+        &self.state.device_id
+    }
+
+    /// The vault key, to be protected by Windows Hello or Touch ID.
+    pub fn user_key_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        Ok(self.session()?.user_key.to_bytes())
+    }
+
+    /// Store what protecting `key` produced.
+    pub fn enable_quick_unlock(&mut self, key: &[u8], stored: String) -> Result<()> {
+        // The account may have changed while the dialog was open
+        if *self.user_key_bytes()? != key {
+            return Err(Error::msg("The account changed. Try again."));
+        }
+        self.state.account.as_mut().ok_or(Error::NotLoggedIn)?.quick_unlock = Some(stored);
+        self.save_state()
+    }
+
+    pub fn disable_quick_unlock(&mut self) -> Result<()> {
+        if let Some(acc) = self.state.account.as_mut() {
+            acc.quick_unlock = None;
+        }
+        self.save_state()
+    }
+
+    pub fn quick_unlock_data(&self) -> Result<String> {
+        self.account()?.quick_unlock.clone().ok_or_else(|| Error::msg("Quick unlock is not turned on"))
+    }
+
+    /// Unlock with the key that Windows Hello or Touch ID released.
+    pub fn unlock_with_user_key(&mut self, key: &[u8]) -> Result<()> {
+        let acc = self.account()?;
+        if acc.quick_unlock.is_none() {
+            return Err(Error::msg("Quick unlock is not turned on"));
+        }
+        let user_key = SymKey::from_bytes(key)?;
+        // The tokens are encrypted with the current key, so this tells a stale one apart
+        let tokens: Option<Tokens> = crypto::decrypt_str(&acc.tokens, &user_key).ok().and_then(|s| serde_json::from_str(&s).ok());
+        let stale_private_key = acc.private_key.as_deref().is_some_and(|k| crypto::decrypt_private_key(k, &user_key).is_err());
+        let Some(tokens) = tokens.filter(|_| !stale_private_key) else {
+            self.disable_quick_unlock()?;
+            return Err(Error::msg("The vault key has changed. Unlock with your master password."));
+        };
         let cache = self.load_cache();
         self.open_session(user_key, tokens, cache);
         Ok(())
@@ -766,8 +907,35 @@ impl Vault {
         }
     }
 
+    /// Sync while holding the vault. A shared vault uses [`sync_shared`].
     pub async fn sync(&mut self) -> Result<VaultView> {
-        let raw = camelize(self.call(Method::GET, "/sync?excludeDomains=true", None).await?);
+        let mut request = self.begin_sync(false).await?;
+        let raw = match request.download(&mut |_| {}).await {
+            Err(Error::Unauthorized) => {
+                request = self.begin_sync(true).await?;
+                request.download(&mut |_| {}).await?
+            }
+            r => r?,
+        };
+        self.finish_sync(request, raw, &mut |_| {})?.ok_or_else(|| Error::msg("The vault changed during the sync"))
+    }
+
+    pub async fn begin_sync(&mut self, refresh: bool) -> Result<SyncRequest> {
+        let api = Api::new(&self.account()?.server);
+        let token = if refresh { self.refresh_tokens().await? } else { self.access_token().await? };
+        let s = self.session()?;
+        Ok(SyncRequest { api, token, session: s.id, edits: s.edits })
+    }
+
+    /// Apply a downloaded sync. `None` if items changed since the request, as
+    /// the download may predate the change.
+    pub fn finish_sync(&mut self, request: SyncRequest, raw: Value, progress: &mut (dyn FnMut(SyncProgress) + Send)) -> Result<Option<VaultView>> {
+        // Locked, or logged in again, while downloading
+        let s = self.session.as_ref().filter(|s| s.id == request.session).ok_or(Error::Locked)?;
+        if s.edits != request.edits {
+            return Ok(None);
+        }
+        let raw = camelize(raw);
         let take = |k: &str| raw.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
         let cache = Cache { profile: raw.get("profile").cloned().unwrap_or(Value::Null), folders: take("folders"), ciphers: take("ciphers"), last_sync: now_secs() };
         if let Some(acc) = self.state.account.as_mut() {
@@ -782,9 +950,9 @@ impl Vault {
         self.save_state()?;
         let s = self.session_mut()?;
         s.cache = cache;
-        s.rebuild();
+        s.rebuild_with(&mut |done, total| progress(SyncProgress::Decrypting { done, total }));
         self.save_cache()?;
-        self.view()
+        self.view().map(Some)
     }
 
     // ---------- reading ----------
@@ -967,6 +1135,7 @@ impl Vault {
         let id = str_of(&resp, "id").ok_or_else(|| Error::msg("Unexpected server response"))?;
         let s = self.session_mut()?;
         s.upsert(resp);
+        s.edits += 1;
         s.rebuild();
         self.save_cache()?;
         Ok(id)
@@ -985,6 +1154,7 @@ impl Vault {
             }
         }
         let s = self.session_mut()?;
+        s.edits += 1;
         s.rebuild();
         self.save_cache()
     }
@@ -997,6 +1167,7 @@ impl Vault {
         } else if let Some(c) = s.cache.ciphers.iter_mut().find(|c| c.get("id").and_then(Value::as_str) == Some(id)) {
             c["deletedDate"] = Value::Null;
         }
+        s.edits += 1;
         s.rebuild();
         self.save_cache()
     }
@@ -1011,6 +1182,7 @@ impl Vault {
         let id = str_of(&resp, "id").ok_or_else(|| Error::msg("Unexpected server response"))?;
         let s = self.session_mut()?;
         s.cache.folders.push(resp);
+        s.edits += 1;
         s.rebuild();
         self.save_cache()?;
         Ok(id)

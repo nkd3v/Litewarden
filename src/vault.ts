@@ -1,4 +1,4 @@
-import { api, EditItem, errText, ItemDetail, ItemSummary, Kind, Row, Status, VaultView } from './ipc';
+import { api, EditItem, errText, ItemDetail, ItemSummary, Kind, Row, Status, SyncProgress, VaultView } from './ipc';
 import { clear, h, icon, iconButton, Icons, toast } from './dom';
 import { confirmDialog, generatorDialog, promptDialog, repromptDialog, settingsDialog } from './dialogs';
 import { renderEditor } from './editor';
@@ -40,6 +40,28 @@ function formatDate(iso?: string | null) {
   return isNaN(+d) ? '' : d.toLocaleString();
 }
 
+const size = (bytes: number) => (bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
+
+/** A sync step in words; `fraction` is left out when the amount of work is unknown. */
+function describeSync(p: SyncProgress): { label: string; detail: string; fraction?: number } {
+  switch (p.stage) {
+    case 'requesting':
+      return { label: 'Contacting server…', detail: '' };
+    case 'downloading':
+      return {
+        label: 'Downloading vault…',
+        detail: p.total ? `${size(p.received)} of ${size(p.total)}` : size(p.received),
+        fraction: p.total ? p.received / p.total : undefined,
+      };
+    case 'decrypting':
+      return {
+        label: 'Decrypting items…',
+        detail: `${p.done.toLocaleString()} of ${p.total.toLocaleString()}`,
+        fraction: p.total ? p.done / p.total : 1,
+      };
+  }
+}
+
 export function renderVault(root: HTMLElement, status: Status, reroute: () => void): () => void {
   let view: VaultView = { items: [], folders: [], organizations: [], lastSync: 0 };
   let filter: Filter = { t: 'all' };
@@ -48,6 +70,10 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
   let selected: string | null = null;
   let detailTimer = 0;
   let syncing = false;
+  // Set once this screen is gone, so a sync still running then stays quiet
+  let closed = false;
+  let progress: SyncProgress | null = null;
+  let syncError = '';
 
   // ---------- layout ----------
   const sidebar = h('nav', { class: 'sidebar', 'aria-label': 'Filters' });
@@ -62,6 +88,11 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
   const spacer = h('div', { class: 'list-spacer' });
   const scroller = h('div', { class: 'list-scroll', role: 'listbox', 'aria-label': 'Items', tabindex: '0' }, spacer);
   const listInfo = h('div', { class: 'list-info muted small' });
+  // Takes the place of the list until the first sync has brought the items.
+  const syncLabel = h('div', { role: 'status' });
+  const syncBar = h('progress', { class: 'sync-bar', 'aria-label': 'Sync progress' });
+  const syncDetail = h('div', { class: 'muted small' });
+  const syncPanel = h('div', { class: 'list-empty sync-panel' }, syncLabel, syncBar, syncDetail);
   const list = h('section', { class: 'list' }, listHead, scroller, h('div', { class: 'list-foot' }, listInfo, syncBtn));
   const detail = h('section', { class: 'detail' });
   clear(root, h('div', { class: 'app' }, sidebar, list, detail));
@@ -92,9 +123,29 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
     return query.split(/\s+/).every((t) => hay.includes(t));
   };
 
+  const renderInfo = () => {
+    if (progress) {
+      const p = describeSync(progress);
+      listInfo.textContent = p.detail ? `${p.label} ${p.detail}` : p.label;
+    } else {
+      listInfo.textContent = `${filtered.length} item${filtered.length === 1 ? '' : 's'}`;
+    }
+  };
+
+  const renderProgress = () => {
+    renderInfo();
+    if (!progress) return;
+    const p = describeSync(progress);
+    // Only touch the live region when the step changes, not on every count
+    if (syncLabel.textContent !== p.label) syncLabel.textContent = p.label;
+    syncDetail.textContent = p.detail;
+    if (p.fraction === undefined) syncBar.removeAttribute('value');
+    else syncBar.value = p.fraction;
+  };
+
   const refilter = () => {
     filtered = view.items.filter(matches);
-    listInfo.textContent = `${filtered.length} item${filtered.length === 1 ? '' : 's'}`;
+    renderInfo();
     renderRows();
   };
 
@@ -198,7 +249,10 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
     }
     spacer.replaceChildren(...rows);
     if (!filtered.length) {
-      spacer.replaceChildren(h('div', { class: 'list-empty muted' }, query ? 'No matching items' : 'No items'));
+      // Nothing synced yet: an empty list would look like an empty vault
+      const first = !view.lastSync;
+      const message = first && syncError ? `Sync failed: ${syncError}` : query ? 'No matching items' : 'No items';
+      spacer.replaceChildren(first && syncing ? syncPanel : h('div', { class: 'list-empty muted' }, message));
     }
   };
   scroller.addEventListener('scroll', () => {
@@ -452,19 +506,40 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
   const doSync = async (quiet = false) => {
     if (syncing) return;
     syncing = true;
+    syncError = '';
     syncBtn.classList.add('spinning');
+    progress = { stage: 'requesting' };
+    renderProgress();
+    renderRows();
+    let finished = false;
     try {
-      setView(await api.sync());
+      const synced = await api.sync((p) => {
+        // A late message must not bring the progress back
+        if (finished) return;
+        progress = p;
+        renderProgress();
+      });
+      finished = true;
+      progress = null;
+      if (closed) return;
+      setView(synced);
       if (!quiet) toast('Vault synced');
     } catch (e) {
+      // For example: locked while downloading
+      if (closed) return;
       const msg = errText(e);
+      syncError = msg;
       toast(`Sync failed: ${msg}`, 'error');
       if (/expired/i.test(msg)) {
         await api.logout();
         reroute();
       }
     } finally {
+      finished = true;
+      progress = null;
       syncing = false;
+      renderInfo();
+      renderRows();
       syncBtn.classList.remove('spinning');
       syncBtn.title = view.lastSync ? `Last sync ${new Date(view.lastSync * 1000).toLocaleTimeString()}` : 'Sync now';
     }
@@ -508,6 +583,7 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
   search.focus();
 
   return () => {
+    closed = true;
     stopTimer();
     ro.disconnect();
     document.removeEventListener('keydown', onKey);

@@ -13,7 +13,7 @@ use litewarden_lib::crypto::{self, Kdf, SymKey};
 use litewarden_lib::error::Error;
 use litewarden_lib::models::EditItem;
 use litewarden_lib::passkey::{Assertion, AssertionRequest, Authenticator};
-use litewarden_lib::vault::{LoginOutcome, LoginRequest, Vault};
+use litewarden_lib::vault::{sync_shared, LoginOutcome, LoginRequest, SyncProgress, Vault};
 use rsa::{pkcs8::DecodePrivateKey, Oaep, RsaPrivateKey, RsaPublicKey};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -41,6 +41,10 @@ struct Mock {
     rp_id: Option<String>,
     /// Returned to a passkey login if the passkey is set up for encryption.
     prf_option: Option<Value>,
+    /// The server does not know the passkey.
+    reject_passkey: bool,
+    /// How long the next sync takes to arrive.
+    sync_delay_ms: u64,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -94,6 +98,7 @@ fn route(m: &mut Mock, method: &str, path: &str, headers: &HashMap<String, Strin
                 m.refresh_calls += 1;
                 ok(m, json!({}))
             }
+            Some("webauthn") if m.reject_passkey => (400, json!({ "error": "invalid_grant" })),
             Some("webauthn") => {
                 assert_eq!(form["token"], "passkey-token");
                 assert_eq!((form["client_id"].as_str(), form["scope"].as_str()), ("desktop", "api offline_access"));
@@ -189,6 +194,11 @@ fn handle(stream: TcpStream, state: &Shared) {
     let mut body = vec![0; len];
     reader.read_exact(&mut body).unwrap();
     let (status, resp) = route(&mut state.lock().unwrap(), &method, &path, &headers, &body);
+    // The response is fixed before the delay, so it can be out of date on arrival
+    if path.starts_with("/api/sync") {
+        let delay = std::mem::take(&mut state.lock().unwrap().sync_delay_ms);
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+    }
     let text = if resp.is_null() { String::new() } else { resp.to_string() };
     let mut s = stream;
     write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
@@ -242,6 +252,8 @@ fn setup() -> (Shared, String) {
         revision: 0,
         rp_id: Some("127.0.0.1".into()),
         prf_option: Some(prf_option),
+        reject_passkey: false,
+        sync_delay_ms: 0,
     };
     let state = Arc::new(Mutex::new(mock));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -249,7 +261,8 @@ fn setup() -> (Shared, String) {
     let s2 = state.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            handle(stream, &s2);
+            let state = s2.clone();
+            std::thread::spawn(move || handle(stream, &state));
         }
     });
     (state, format!("http://127.0.0.1:{port}"))
@@ -278,7 +291,14 @@ async fn full_flow() {
     assert_eq!(v.status().state, "unlocked");
 
     // Sync (token expires in 30s, so this also exercises refresh)
-    let view = v.sync().await.unwrap();
+    let mut steps = Vec::new();
+    let shared = tokio::sync::Mutex::new(v);
+    let view = sync_shared(&shared, &mut |p| steps.push(p)).await.unwrap();
+    let mut v = shared.into_inner();
+    assert_eq!(steps[0], SyncProgress::Requesting);
+    assert!(steps.iter().any(|p| matches!(p, SyncProgress::Downloading { received, total: Some(total) } if received == total && *total > 0)));
+    let items = view.items.len();
+    assert_eq!(steps.last(), Some(&SyncProgress::Decrypting { done: items, total: items }));
     assert!(mock.lock().unwrap().refresh_calls >= 1);
     let names: Vec<&str> = view.items.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(names, ["GitHub", "Shared DB", "Visa", "Wifi"]);
@@ -460,10 +480,93 @@ async fn passkey_login_refusals() {
     assert_eq!(key.uses.load(Ordering::SeqCst), uses);
 
     mock.lock().unwrap().rp_id = None;
-    let err = v.login_passkey(&server, key).await.unwrap_err();
+    let err = v.login_passkey(&server, key.clone()).await.unwrap_err();
     assert_eq!(err.to_string(), "This server does not support logging in with a passkey");
-
     assert_eq!(mock.lock().unwrap().token_calls, 0);
+
+    // For example a passkey that was only added for two-step login
+    {
+        let mut m = mock.lock().unwrap();
+        m.rp_id = Some("127.0.0.1".into());
+        m.reject_passkey = true;
+    }
+    let err = v.login_passkey(&server, key).await.unwrap_err();
+    assert!(err.to_string().starts_with("The server rejected this passkey."), "{err}");
     assert_eq!(v.status().state, "loggedOut");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quick_unlock() {
+    let (_mock, server) = setup();
+    let (mut v, dir) = new_vault();
+    assert!(v.user_key_bytes().is_err() && v.quick_unlock_data().is_err());
+    assert_eq!(v.login_passkey(&server, FakeKey { prf: Some(PRF), ..Default::default() }).await.unwrap(), LoginOutcome::Success);
+    v.sync().await.unwrap();
+
+    // Turning it on stores what the system returned, and only for the key in use
+    let key = v.user_key_bytes().unwrap();
+    assert!(v.enable_quick_unlock(&[0; 64], "protected".into()).is_err());
+    assert!(!v.status().quick_unlock);
+    v.enable_quick_unlock(&key, "protected".into()).unwrap();
+
+    // It survives a restart and opens the cached vault
+    let mut v = Vault::load(dir.clone()).unwrap();
+    assert!(v.status().quick_unlock);
+    assert_eq!(v.quick_unlock_data().unwrap(), "protected");
+    v.unlock_with_user_key(&key).unwrap();
+    assert_eq!(v.view().unwrap().items.len(), 4);
+    assert_eq!(&*v.field_value("c1", "password").unwrap(), "old-pass");
+    let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
+    assert!(!state.contains(&B64.encode(&*key)), "vault key leaked to disk");
+
+    // A key that no longer fits is refused and forgotten
+    v.lock();
+    assert!(v.unlock_with_user_key(&[0; 64]).is_err());
+    assert_eq!(v.status().state, "locked");
+    assert!(!v.status().quick_unlock);
+    assert!(v.unlock_with_user_key(&key).is_err(), "turned off");
+
+    // Logging out forgets it too
+    v.unlock(PASSWORD).await.unwrap();
+    v.enable_quick_unlock(&key, "protected".into()).unwrap();
+    v.logout().unwrap();
+    assert!(!v.status().quick_unlock && v.quick_unlock_data().is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vault_stays_usable_during_a_slow_sync() {
+    let (mock, server) = setup();
+    let (mut v, dir) = new_vault();
+    assert_eq!(v.login_passkey(&server, FakeKey { prf: Some(PRF), ..Default::default() }).await.unwrap(), LoginOutcome::Success);
+    v.sync().await.unwrap();
+    let vault = Arc::new(tokio::sync::Mutex::new(v));
+    let slow_sync = || {
+        mock.lock().unwrap().sync_delay_ms = 1500;
+        let vault = vault.clone();
+        tokio::spawn(async move { sync_shared(&vault, &mut |_| {}).await })
+    };
+    let downloading = || tokio::time::sleep(std::time::Duration::from_millis(500));
+    let soon = std::time::Duration::from_millis(200);
+
+    // Settings can be saved, and an edit made now is not undone by the older download
+    let sync = slow_sync();
+    downloading().await;
+    {
+        let mut v = tokio::time::timeout(soon, vault.lock()).await.expect("sync holds the vault");
+        let settings = v.settings().clone();
+        v.set_settings(settings).unwrap();
+        v.delete_item("c2", false).await.unwrap();
+    }
+    let view = sync.await.unwrap().unwrap();
+    assert!(view.items.iter().find(|i| i.id == "c2").unwrap().deleted);
+
+    // Locking takes effect at once, and the download does not reopen the vault
+    let sync = slow_sync();
+    downloading().await;
+    tokio::time::timeout(soon, vault.lock()).await.expect("sync holds the vault").lock();
+    assert!(matches!(sync.await.unwrap(), Err(Error::Locked)));
+    assert!(!vault.lock().await.is_unlocked());
     let _ = std::fs::remove_dir_all(dir);
 }
