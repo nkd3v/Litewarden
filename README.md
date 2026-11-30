@@ -71,6 +71,10 @@ cd src-tauri && cargo test          # crypto vectors, TOTP RFC 6238, generator, 
 - If bitwarden.com asks for a captcha, use API key login.
 - Not supported yet: SSO and key-connector accounts, FIDO2/WebAuthn and Duo two-step login, passkeys, attachments, Sends, collection management, creating organization items, and the newer XChaCha20 (type 7) encryption.
 
+## Contributing
+
+Contributions are welcome. Because Litewarden is also offered under commercial licenses, every contributor must accept the [contributor agreement](Contributors.md) by adding their name to its contributor list in their first pull request. The agreement gives the original author joint copyright in your contribution; you keep full rights to it too, and anything released from it must also be released under a free or open-source license.
+
 ## License
 
 Litewarden is Copyright (C) nkd3v and licensed under the **GPLv3 with a FLOSS exception**, modelled on [WinFsp's licensing](https://github.com/winfsp/winfsp/blob/master/License.txt). See [License.txt](License.txt) for the full terms.
