@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, State, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 use zeroize::Zeroizing;
 
@@ -12,6 +12,7 @@ use crate::crypto::sha256_b64;
 use crate::error::{Error, Result};
 use crate::generator::{self, PasswordOptions};
 use crate::models::{EditItem, ItemDetail, VaultView};
+use crate::passkey::{self, PlatformAuthenticator};
 use crate::totp::TotpCode;
 use crate::util::now_secs;
 use crate::vault::{LoginOutcome, LoginRequest, Settings, Status, Vault};
@@ -120,6 +121,25 @@ pub async fn login_new_device(st: S<'_>, otp: String) -> Result<LoginOutcome> {
 #[tauri::command]
 pub async fn send_two_factor_email(st: S<'_>) -> Result<()> {
     st.vault.lock().await.send_two_factor_email().await
+}
+
+#[tauri::command]
+pub fn passkey_available() -> bool {
+    passkey::available()
+}
+
+#[tauri::command]
+pub async fn login_passkey(window: WebviewWindow, st: S<'_>, server: String) -> Result<LoginOutcome> {
+    st.touch();
+    let authenticator = PlatformAuthenticator::new(&window)?;
+    st.vault.lock().await.login_passkey(&server, authenticator).await
+}
+
+#[tauri::command]
+pub async fn login_passkey_password(st: S<'_>, password: String) -> Result<()> {
+    let password = Zeroizing::new(password);
+    st.touch();
+    st.vault.lock().await.login_passkey_password(&password).await
 }
 
 #[tauri::command]

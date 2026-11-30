@@ -15,6 +15,7 @@ use crate::api::{self, Api, Device, TokenOutcome};
 use crate::crypto::{self, Kdf, SymKey};
 use crate::error::{Error, Result};
 use crate::models::*;
+use crate::passkey::{self, Authenticator};
 use crate::totp::{Totp, TotpCode};
 use crate::util::{camelize, ci, iso_now, now_secs};
 
@@ -101,6 +102,48 @@ struct Pending {
     api_key: Option<(String, String)>,
 }
 
+/// What a successful token request gives us. The account is stored once the
+/// user key has been unwrapped.
+struct Grant {
+    server: String,
+    email: String,
+    kdf: Kdf,
+    enc_user_key: String,
+    private_key: Option<String>,
+    tokens: Tokens,
+}
+
+impl Grant {
+    /// `kdf` is used where the response does not include the account's parameters.
+    fn new(json: &Value, server: String, email: String, kdf: Kdf, api_key: Option<(String, String)>) -> Result<Self> {
+        let enc_user_key = str_of(json, "Key")
+            .or_else(|| {
+                let opts = ci(json, "UserDecryptionOptions")?;
+                str_of(ci(opts, "MasterPasswordUnlock")?, "MasterKeyEncryptedUserKey")
+            })
+            .ok_or_else(|| Error::msg("The server did not return a vault key (SSO / key-connector accounts are not supported)"))?;
+        let tokens = Tokens {
+            access: str_of(json, "access_token").ok_or_else(|| Error::msg("No access token returned"))?,
+            refresh: str_of(json, "refresh_token"),
+            expiry: now_secs() + ci(json, "expires_in").and_then(Value::as_u64).unwrap_or(3600),
+            api_key,
+        };
+        let kdf = kdf_of(json, kdf).unwrap_or(kdf);
+        Ok(Grant { server, email, kdf, enc_user_key, private_key: str_of(json, "PrivateKey"), tokens })
+    }
+}
+
+/// The KDF parameters in a token response, if it has any.
+fn kdf_of(json: &Value, fallback: Kdf) -> Option<Kdf> {
+    let num = |k: &str| ci(json, k).and_then(Value::as_u64).map(|n| n as u32);
+    Some(Kdf {
+        kind: num("Kdf")? as u8,
+        iterations: num("KdfIterations").unwrap_or(fallback.iterations),
+        memory: num("KdfMemory"),
+        parallelism: num("KdfParallelism"),
+    })
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
@@ -116,6 +159,8 @@ pub enum LoginOutcome {
     Success,
     TwoFactor { providers: Vec<u8> },
     NewDevice,
+    /// The passkey was accepted but could not decrypt the vault.
+    MasterPassword { email: String },
 }
 
 #[derive(Deserialize, Default)]
@@ -133,6 +178,8 @@ pub struct Vault {
     state: Persisted,
     session: Option<Session>,
     pending: Option<Pending>,
+    /// A passkey login that still needs the master password.
+    pending_passkey: Option<Grant>,
 }
 
 async fn derive_key(password: &str, email: &str, kdf: Kdf) -> Result<Zeroizing<[u8; 32]>> {
@@ -366,7 +413,7 @@ impl Vault {
         if fresh {
             state.device_id = uuid::Uuid::new_v4().to_string();
         }
-        let v = Vault { dir, state, session: None, pending: None };
+        let v = Vault { dir, state, session: None, pending: None, pending_passkey: None };
         if fresh {
             v.save_state()?;
         }
@@ -518,47 +565,96 @@ impl Vault {
 
     fn finish_login(&mut self, json: Value, remember: bool) -> Result<()> {
         let p = self.pending.take().ok_or_else(|| Error::msg("Start the login again"))?;
-        let enc_key = str_of(&json, "Key")
-            .or_else(|| {
-                let opts = ci(&json, "UserDecryptionOptions")?;
-                str_of(ci(opts, "MasterPasswordUnlock")?, "MasterKeyEncryptedUserKey")
-            })
-            .ok_or_else(|| Error::msg("The server did not return a vault key (SSO / key-connector accounts are not supported)"))?;
-        let user_key = crypto::decrypt_user_key(&enc_key, &p.master_key)?;
-        let tokens = Tokens {
-            access: str_of(&json, "access_token").ok_or_else(|| Error::msg("No access token returned"))?,
-            refresh: str_of(&json, "refresh_token"),
-            expiry: now_secs() + ci(&json, "expires_in").and_then(Value::as_u64).unwrap_or(3600),
-            api_key: p.api_key,
-        };
+        let grant = Grant::new(&json, p.server, p.email, p.kdf, p.api_key)?;
+        let user_key = crypto::decrypt_user_key(&grant.enc_user_key, &p.master_key)?;
         if remember {
             if let Some(t) = str_of(&json, "TwoFactorToken") {
-                self.state.remember.insert(p.email.clone(), t);
+                self.state.remember.insert(grant.email.clone(), t);
             }
         }
-        let num = |k: &str| ci(&json, k).and_then(Value::as_u64).map(|n| n as u32);
-        let kdf = match num("Kdf") {
-            Some(kind) => Kdf {
-                kind: kind as u8,
-                iterations: num("KdfIterations").unwrap_or(p.kdf.iterations),
-                memory: num("KdfMemory"),
-                parallelism: num("KdfParallelism"),
-            },
-            None => p.kdf,
-        };
+        self.store_login(grant, user_key)
+    }
+
+    /// Persist a successful login and unlock the vault.
+    fn store_login(&mut self, grant: Grant, user_key: SymKey) -> Result<()> {
         self.state.account = Some(Account {
-            server: p.server,
-            email: p.email,
+            server: grant.server,
+            email: grant.email,
             name: None,
-            kdf,
-            user_key: enc_key,
-            private_key: str_of(&json, "PrivateKey"),
-            tokens: crypto::encrypt_str(&serde_json::to_string(&tokens)?, &user_key)?,
+            kdf: grant.kdf,
+            user_key: grant.enc_user_key,
+            private_key: grant.private_key,
+            tokens: crypto::encrypt_str(&serde_json::to_string(&grant.tokens)?, &user_key)?,
         });
         let _ = fs::remove_file(self.dir.join(CACHE_FILE));
         self.save_state()?;
-        self.open_session(user_key, tokens, Cache::default());
+        self.open_session(user_key, grant.tokens, Cache::default());
         Ok(())
+    }
+
+    // ---------- passkey login ----------
+
+    /// Log in with a passkey. If the passkey cannot decrypt the vault, the result
+    /// is `MasterPassword` and `login_passkey_password` finishes the job.
+    pub async fn login_passkey(&mut self, server: &str, authenticator: impl Authenticator) -> Result<LoginOutcome> {
+        self.lock();
+        let server = api::normalize_server(server)?;
+        let api = Api::new(&server);
+        let challenge = api.passkey_options().await?;
+        let invalid = || Error::msg("The server sent invalid passkey options");
+        let token = str_of(&challenge, "token").ok_or_else(invalid)?;
+        let request = passkey::assertion_request(&server, ci(&challenge, "options").ok_or_else(invalid)?)?;
+        let (request, assertion) = tokio::task::spawn_blocking(move || {
+            let assertion = authenticator.get_assertion(&request);
+            (request, assertion)
+        })
+        .await
+        .map_err(|e| Error::msg(e.to_string()))?;
+        let assertion = assertion?;
+
+        let device = Device { id: &self.state.device_id };
+        let form = Api::passkey_form(&device, &token, &passkey::device_response(&request, &assertion));
+        let TokenOutcome::Success(json) = api.token(form, None).await? else {
+            return Err(Error::msg("The server asked for further verification, which passkey login does not support"));
+        };
+        let access = str_of(&json, "access_token").ok_or_else(|| Error::msg("No access token returned"))?;
+        let email = passkey::token_email(&access)?;
+        let default_kdf = Kdf { kind: 0, iterations: 600_000, memory: None, parallelism: None };
+        let kdf = match kdf_of(&json, default_kdf) {
+            Some(kdf) => kdf,
+            None => api.prelogin(&email).await?,
+        };
+        let grant = Grant::new(&json, server, email, kdf, None)?;
+
+        let prf_option = ci(&json, "UserDecryptionOptions").and_then(|o| ci(o, "WebAuthnPrfOption"));
+        let user_key = prf_option.zip(assertion.prf.as_ref()).and_then(|(option, prf)| {
+            let key = passkey::unwrap_user_key(option, prf).ok()?;
+            // A stale wrapped key must not open a session in which nothing decrypts.
+            if let Some(private_key) = &grant.private_key {
+                crypto::decrypt_private_key(private_key, &key).ok()?;
+            }
+            Some(key)
+        });
+        match user_key {
+            Some(key) => {
+                self.store_login(grant, key)?;
+                Ok(LoginOutcome::Success)
+            }
+            None => {
+                let email = grant.email.clone();
+                self.pending_passkey = Some(grant);
+                Ok(LoginOutcome::MasterPassword { email })
+            }
+        }
+    }
+
+    pub async fn login_passkey_password(&mut self, password: &str) -> Result<()> {
+        let restart = || Error::msg("Start the login again");
+        let grant = self.pending_passkey.as_ref().ok_or_else(restart)?;
+        let master_key = derive_key(password, &grant.email, grant.kdf).await?;
+        let user_key = crypto::decrypt_user_key(&grant.enc_user_key, &master_key)?;
+        let grant = self.pending_passkey.take().ok_or_else(restart)?;
+        self.store_login(grant, user_key)
     }
 
     fn open_session(&mut self, user_key: SymKey, tokens: Tokens, cache: Cache) {
@@ -605,6 +701,7 @@ impl Vault {
     pub fn lock(&mut self) {
         self.session = None;
         self.pending = None;
+        self.pending_passkey = None;
     }
 
     pub fn logout(&mut self) -> Result<()> {

@@ -117,6 +117,8 @@ input.num { width: 64px !important; }
 .center { height: 100%; display: grid; place-items: center; padding: 24px; overflow: auto; }
 .auth { width: min(400px, 100%); padding: 28px; box-shadow: var(--shadow); display: flex; flex-direction: column; }
 .auth > .link { align-self: center; margin-top: 10px; }
+.auth > .passkey { margin-top: 8px; }
+.auth > p.muted { margin-bottom: 14px; }
 .auth > .check { margin: 4px 0 18px; }
 .auth .error { margin-bottom: 10px; }
 .brand { text-align: center; margin-bottom: 22px; }

@@ -8,6 +8,7 @@ Litewarden is an independent alternative to the official [Bitwarden desktop clie
 
 - Log in to bitwarden.com, bitwarden.eu or any self-hosted Bitwarden/Vaultwarden server
 - Master password login with PBKDF2-SHA256 or Argon2id, plus personal API key login
+- Log in with a passkey (Windows only); see [Passkey login](#passkey-login)
 - Two-step login: authenticator app, email and YubiKey OTP, with "remember this device"; new-device email verification
 - Offline unlock from an encrypted local cache, auto-lock after inactivity, lock with Ctrl+L
 - Browse logins, cards, identities, secure notes and SSH keys; filter by type, folder, organization, favorites and trash
@@ -32,10 +33,20 @@ Litewarden is an independent alternative to the official [Bitwarden desktop clie
 | Ctrl/Cmd+N | New item |
 | Ctrl/Cmd+L | Lock |
 
+## Passkey login
+
+**Log in with passkey** on the login screen uses a passkey saved for login in your web vault (Settings → Security → Master password → Log in with passkey). Choose the server, click the button and confirm with Windows Hello or a security key. No email address or two-step code is needed.
+
+- **Server:** bitwarden.com, bitwarden.eu, Bitwarden self-hosted, or a Vaultwarden version that includes passkey login (merged upstream on 30 November 2026).
+- **Master password:** you are not asked for it if the passkey is set up for vault encryption *and* both Windows (WebAuthn API version 4 or later) and the authenticator support the PRF extension. Otherwise, including on Windows 10, the passkey logs you in and you enter your master password to decrypt the vault.
+- **Unlocking** a locked vault still uses the master password.
+- **macOS and Linux** don't show the button yet.
+
 ## Security model
 
 - **Keys never reach the webview.** Key derivation, decryption and encryption happen in Rust (`src-tauri/src/crypto.rs`). The UI receives item names and non-secret fields. Passwords, card numbers, hidden fields and TOTP secrets are sent only when you reveal them, and are copied to the clipboard directly from Rust.
 - **Nothing usable is stored in plaintext.** The local cache is the server's encrypted sync data. Access and refresh tokens (and the API key, if used) are encrypted with your vault key, so a stolen data directory is no more useful than the encrypted vault itself.
+- **Passkeys are bound to the server you chose.** Litewarden refuses a challenge for any other relying party, and the PRF result that decrypts the vault is never sent anywhere.
 - **KDF downgrade protection.** Litewarden refuses PBKDF2 below 5,000 iterations and weak Argon2 parameters.
 - **Strict CSP** with no remote content, no inline scripts and a frozen prototype; the webview is given only the event permission.
 - Ciphers use Bitwarden's standard formats: AES-256-CBC + HMAC-SHA256 (EncString type 2) and RSA-OAEP for organization keys. Unit tests check the implementation against vectors generated independently with Node.js `crypto` (`src-tauri/tests/vectors.mjs`).
@@ -69,7 +80,7 @@ cd src-tauri && cargo test          # crypto vectors, TOTP RFC 6238, generator, 
 
 - Bitwarden's servers accept only their own client identifiers, so Litewarden identifies itself as the `desktop` client type and registers as a device named "Litewarden".
 - If bitwarden.com asks for a captcha, use API key login.
-- Not supported yet: SSO and key-connector accounts, FIDO2/WebAuthn and Duo two-step login, passkeys, attachments, Sends, collection management, creating organization items, and the newer XChaCha20 (type 7) encryption.
+- Not supported yet: SSO and key-connector accounts, FIDO2/WebAuthn and Duo two-step login, passkeys stored in vault items, passkey unlock, attachments, Sends, collection management, creating organization items, and the newer XChaCha20 (type 7) encryption.
 
 ## Contributing
 
@@ -96,6 +107,7 @@ src/                  TypeScript UI (no framework)
 src-tauri/src/
   crypto.rs           KDFs, EncString, RSA
   api.rs              Bitwarden REST client
+  passkey/            WebAuthn login: protocol, Windows API
   vault.rs            account state, login, sync, item operations (UI-independent)
   commands.rs         Tauri commands, clipboard
   totp.rs generator.rs models.rs util.rs

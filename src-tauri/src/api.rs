@@ -210,6 +210,27 @@ impl Api {
         f
     }
 
+    /// A challenge for logging in with a passkey, and the token that goes back with the answer.
+    pub async fn passkey_options(&self) -> Result<Value> {
+        let resp = client().get(format!("{}/accounts/webauthn/assertion-options", self.urls.identity)).send().await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Err(Error::msg("This server does not support logging in with a passkey"));
+        }
+        json_or_err(resp).await
+    }
+
+    pub fn passkey_form(device: &Device, token: &str, device_response: &str) -> Vec<(&'static str, String)> {
+        let mut f = vec![
+            ("grant_type", "webauthn".to_string()),
+            ("token", token.to_string()),
+            ("deviceResponse", device_response.to_string()),
+            ("scope", "api offline_access".to_string()),
+            ("client_id", CLIENT_ID.to_string()),
+        ];
+        f.extend(device.form());
+        f
+    }
+
     pub async fn refresh(&self, refresh_token: &str) -> Result<Value> {
         let form = [("grant_type", "refresh_token"), ("client_id", CLIENT_ID), ("refresh_token", refresh_token)];
         let resp = client().post(format!("{}/connect/token", self.urls.identity)).form(&form).send().await?;

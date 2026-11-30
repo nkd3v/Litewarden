@@ -58,7 +58,9 @@ export function renderLogin(root: HTMLElement, done: () => void) {
     h('div', { class: 'field' }, h('label', { for: 'client-secret' }, 'client_secret'), clientSecret),
   );
   const submit = h('button', { class: 'primary block', type: 'submit' }, 'Log in');
+  const passkey = h('button', { class: 'block passkey hidden', type: 'button' }, 'Log in with passkey');
   const err = h('p', { class: 'error', role: 'alert' });
+  const server = () => (region.value === 'custom' ? serverUrl.value.trim() : region.value);
 
   const form = h(
     'form',
@@ -71,15 +73,41 @@ export function renderLogin(root: HTMLElement, done: () => void) {
     apiKey,
     err,
     submit,
+    passkey,
   );
+
+  api.passkeyAvailable().then(
+    (ok) => passkey.classList.toggle('hidden', !ok),
+    () => {},
+  );
+  passkey.addEventListener('click', () => {
+    err.textContent = '';
+    if (!server()) {
+      err.textContent = 'Enter the server URL';
+      return serverUrl.focus();
+    }
+    submit.disabled = true;
+    busy(passkey, 'Waiting for passkey…', async () => {
+      try {
+        const outcome = await api.loginPasskey(server());
+        pw.input.value = '';
+        handle(outcome);
+      } catch (ex) {
+        err.textContent = errText(ex);
+      } finally {
+        submit.disabled = false;
+      }
+    });
+  });
 
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     err.textContent = '';
+    passkey.disabled = true;
     busy(submit, 'Logging in…', async () => {
       try {
         const outcome = await api.login({
-          server: region.value === 'custom' ? serverUrl.value : region.value,
+          server: server(),
           email: email.value,
           password: pw.input.value,
           clientId: clientId.value || undefined,
@@ -89,14 +117,18 @@ export function renderLogin(root: HTMLElement, done: () => void) {
         handle(outcome);
       } catch (ex) {
         err.textContent = errText(ex);
+      } finally {
+        passkey.disabled = false;
       }
     });
   });
 
   const handle = (o: LoginOutcome) => {
     if (o.status === 'success') return done();
-    if (o.status === 'twoFactor') return renderTwoFactor(root, o.providers, handle, () => renderLogin(root, done));
-    renderNewDevice(root, handle, () => renderLogin(root, done));
+    const back = () => renderLogin(root, done);
+    if (o.status === 'twoFactor') return renderTwoFactor(root, o.providers, handle, back);
+    if (o.status === 'masterPassword') return renderPasskeyPassword(root, o.email, done, back);
+    renderNewDevice(root, handle, back);
   };
 
   clear(root, h('main', { class: 'center' }, form));
@@ -164,6 +196,41 @@ function renderNewDevice(root: HTMLElement, handle: (o: LoginOutcome) => void, b
   });
   clear(root, h('main', { class: 'center' }, form));
   code.focus();
+}
+
+/** Shown after a passkey login when the passkey itself cannot decrypt the vault. */
+function renderPasskeyPassword(root: HTMLElement, email: string, done: () => void, back: () => void) {
+  const pw = passwordInput('password', 'Master password', 'current-password');
+  const err = h('p', { class: 'error', role: 'alert' });
+  const submit = h('button', { class: 'primary block', type: 'submit' }, 'Unlock');
+  const form = h(
+    'form',
+    { class: 'card auth' },
+    brand('Passkey accepted'),
+    h('p', { class: 'account-line' }, h('strong', null, email)),
+    h('p', { class: 'muted' }, 'This passkey cannot decrypt your vault here. Enter your master password to finish logging in.'),
+    h('div', { class: 'field' }, h('label', { for: 'password' }, 'Master password'), pw.wrap),
+    err,
+    submit,
+    // Locking discards the half-finished login.
+    h('button', { type: 'button', class: 'link', onclick: () => api.lock().then(back) }, 'Back'),
+  );
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    err.textContent = '';
+    busy(submit, 'Unlocking…', async () => {
+      try {
+        await api.loginPasskeyPassword(pw.input.value);
+        pw.input.value = '';
+        done();
+      } catch (ex) {
+        err.textContent = errText(ex);
+        pw.input.select();
+      }
+    });
+  });
+  clear(root, h('main', { class: 'center' }, form));
+  pw.input.focus();
 }
 
 export function renderLock(root: HTMLElement, status: Status, done: () => void, loggedOut: () => void) {

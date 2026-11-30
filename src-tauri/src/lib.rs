@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod error;
 pub mod generator;
 pub mod models;
+pub mod passkey;
 pub mod totp;
 pub mod util;
 pub mod vault;
@@ -48,6 +49,9 @@ pub fn run() {
             commands::login_two_factor,
             commands::login_new_device,
             commands::send_two_factor_email,
+            commands::passkey_available,
+            commands::login_passkey,
+            commands::login_passkey_password,
             commands::unlock,
             commands::lock,
             commands::logout,

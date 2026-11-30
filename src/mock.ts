@@ -85,6 +85,16 @@ export async function installMock() {
         return { status: 'success' };
       case 'send_two_factor_email':
         return null;
+      case 'passkey_available':
+        return true;
+      case 'login_passkey':
+        await wait(600);
+        return { status: 'masterPassword', email: 'alice@example.com' };
+      case 'login_passkey_password':
+        await wait(300);
+        if (args.password !== 'password') throw 'Invalid master password';
+        state = 'unlocked';
+        return null;
       case 'unlock':
         await wait(300);
         if (args.password !== 'password') throw 'Invalid master password';
@@ -190,5 +200,5 @@ export async function installMock() {
     }
     throw `mock: unknown command ${cmd}`;
   });
-  console.info('[litewarden] mock backend active. Login: any email/password, 2FA code 123456; unlock password: "password"');
+  console.info('[litewarden] mock backend active. Login: any email/password, 2FA code 123456; unlock and passkey master password: "password"');
 }

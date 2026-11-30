@@ -1,22 +1,29 @@
 //! End-to-end test of the vault core against an in-process mock of the
-//! Bitwarden API (prelogin, token + 2FA + refresh, sync, cipher CRUD).
+//! Bitwarden API (prelogin, token + 2FA + refresh, passkey login, sync, cipher CRUD).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
+use base64::Engine;
 use litewarden_lib::crypto::{self, Kdf, SymKey};
 use litewarden_lib::error::Error;
 use litewarden_lib::models::EditItem;
+use litewarden_lib::passkey::{Assertion, AssertionRequest, Authenticator};
 use litewarden_lib::vault::{LoginOutcome, LoginRequest, Vault};
 use rsa::{pkcs8::DecodePrivateKey, Oaep, RsaPrivateKey, RsaPublicKey};
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
 const EMAIL: &str = "alice@example.com";
 const PASSWORD: &str = "hunter2 but longer";
 const KDF: Kdf = Kdf { kind: 0, iterations: 5000, memory: None, parallelism: None };
+const PRF: [u8; 32] = [42; 32];
+/// SHA-256("passwordless-login"), the PRF input shared by all Bitwarden clients.
+const PRF_INPUT: &str = "97b006dfd8db597b892c9a50343b5248ba6c328059ef812cec347ce0d774390b";
 
 struct Mock {
     hash: String,
@@ -30,6 +37,10 @@ struct Mock {
     token_calls: u32,
     last_put: Option<Value>,
     revision: u32,
+    /// `None`: the server predates passkey login.
+    rp_id: Option<String>,
+    /// Returned to a passkey login if the passkey is set up for encryption.
+    prf_option: Option<Value>,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -39,6 +50,17 @@ fn route(m: &mut Mock, method: &str, path: &str, headers: &HashMap<String, Strin
     let json_body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     if path == "/identity/accounts/prelogin" {
         return (200, json!({ "kdf": 0, "kdfIterations": KDF.iterations }));
+    }
+    if path == "/identity/accounts/webauthn/assertion-options" {
+        let Some(rp_id) = &m.rp_id else { return (404, Value::Null) };
+        assert_eq!(method, "GET");
+        return (
+            200,
+            json!({
+                "options": { "challenge": "Y2hhbGxlbmdl", "rpId": rp_id, "timeout": 60000, "allowCredentials": [], "userVerification": "required" },
+                "token": "passkey-token", "object": "webAuthnLoginAssertionOptions"
+            }),
+        );
     }
     if path == "/identity/connect/token" {
         m.token_calls += 1;
@@ -71,6 +93,33 @@ fn route(m: &mut Mock, method: &str, path: &str, headers: &HashMap<String, Strin
                 assert_eq!(form["refresh_token"], "refresh-1");
                 m.refresh_calls += 1;
                 ok(m, json!({}))
+            }
+            Some("webauthn") => {
+                assert_eq!(form["token"], "passkey-token");
+                assert_eq!((form["client_id"].as_str(), form["scope"].as_str()), ("desktop", "api offline_access"));
+                assert!(form.contains_key("deviceIdentifier") && !form.contains_key("password"));
+                let response: Value = serde_json::from_str(&form["deviceResponse"]).unwrap();
+                assert_eq!(response["id"], B64URL.encode("credential-1"));
+                assert_eq!(response["type"], "public-key");
+                assert_eq!(response["extensions"], json!({}), "the PRF result must never reach the server");
+                assert_eq!(response["response"]["signature"], B64URL.encode("signature"));
+                assert_eq!(response["response"]["authenticatorData"], B64URL.encode("authenticator-data"));
+                assert_eq!(response["response"]["userHandle"], B64URL.encode("user-1"));
+                let client_data = B64URL.decode(response["response"]["clientDataJSON"].as_str().unwrap()).unwrap();
+                let client_data: Value = serde_json::from_slice(&client_data).unwrap();
+                assert_eq!(client_data["type"], "webauthn.get");
+                assert_eq!(client_data["challenge"], "Y2hhbGxlbmdl");
+                assert_eq!(client_data["origin"], format!("http://{}", headers["host"]));
+                let option = m.prf_option.clone();
+                let (status, mut v) = ok(m, json!({}));
+                let claims = B64URL.encode(json!({ "email": EMAIL }).to_string());
+                m.access = format!("e30.{claims}.{}", m.token_calls);
+                v["access_token"] = m.access.clone().into();
+                v["UserDecryptionOptions"] = json!({ "HasMasterPassword": true });
+                if let Some(option) = option {
+                    v["UserDecryptionOptions"]["WebAuthnPrfOption"] = option;
+                }
+                (status, v)
             }
             _ => (400, json!({ "error": "unsupported_grant_type" })),
         };
@@ -173,6 +222,12 @@ fn setup() -> (Shared, String) {
                 "name": enc("Shared DB", &item_key), "login": { "username": enc("dbadmin", &item_key), "password": enc("s3cret", &item_key) },
                 "revisionDate": "2026-01-01T00:00:00Z", "edit": false }),
     ];
+    let passkey_key = RsaPublicKey::from(&pk).encrypt(&mut rand::rngs::OsRng, Oaep::new::<sha1::Sha1>(), &user_key.to_bytes()).unwrap();
+    let prf_option = json!({
+        "EncryptedPrivateKey": crypto::encrypt(&pk_der, &crypto::stretch(&PRF)).unwrap(),
+        "EncryptedUserKey": format!("4.{}", B64.encode(passkey_key)),
+        "CredentialId": B64URL.encode("credential-1"), "Transports": []
+    });
     let mock = Mock {
         hash: crypto::master_password_hash(&mk, PASSWORD),
         enc_user_key: crypto::encrypt(&user_key.to_bytes(), &stretched).unwrap(),
@@ -185,6 +240,8 @@ fn setup() -> (Shared, String) {
         token_calls: 0,
         last_put: None,
         revision: 0,
+        rp_id: Some("127.0.0.1".into()),
+        prf_option: Some(prf_option),
     };
     let state = Arc::new(Mutex::new(mock));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -295,5 +352,118 @@ async fn full_flow() {
     assert_eq!(v2.status().state, "loggedOut");
     assert_eq!(v2.login(req()).await.unwrap(), LoginOutcome::Success);
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A software stand-in for Windows Hello / a security key.
+#[derive(Clone, Default)]
+struct FakeKey {
+    prf: Option<[u8; 32]>,
+    cancel: bool,
+    uses: Arc<AtomicU32>,
+}
+
+impl Authenticator for FakeKey {
+    fn get_assertion(&self, request: &AssertionRequest) -> litewarden_lib::error::Result<Assertion> {
+        self.uses.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(request.rp_id, "127.0.0.1");
+        let input: String = request.prf_input.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(input, PRF_INPUT);
+        if self.cancel {
+            return Err(Error::msg("Passkey login was cancelled"));
+        }
+        Ok(Assertion {
+            credential_id: b"credential-1".to_vec(),
+            authenticator_data: b"authenticator-data".to_vec(),
+            signature: b"signature".to_vec(),
+            user_handle: b"user-1".to_vec(),
+            prf: self.prf.map(Zeroizing::new),
+        })
+    }
+}
+
+fn new_vault() -> (Vault, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("litewarden-test-{}", uuid::Uuid::new_v4()));
+    (Vault::load(dir.clone()).unwrap(), dir)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passkey_login_with_prf() {
+    let (_mock, server) = setup();
+    let (mut v, dir) = new_vault();
+    let key = FakeKey { prf: Some(PRF), ..Default::default() };
+    assert_eq!(v.login_passkey(&server, key).await.unwrap(), LoginOutcome::Success);
+    let status = v.status();
+    assert_eq!((status.state, status.email.as_deref()), ("unlocked", Some(EMAIL)));
+    v.sync().await.unwrap();
+    assert_eq!(&*v.field_value("c1", "password").unwrap(), "old-pass");
+    assert_eq!(&*v.field_value("c4", "password").unwrap(), "s3cret");
+
+    // The stored account unlocks with the master password like any other
+    v.lock();
+    v.unlock(PASSWORD).await.unwrap();
+    assert_eq!(v.view().unwrap().items.len(), 4);
+
+    let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
+    for secret in ["e30.", "refresh-1", &B64.encode(PRF)] {
+        assert!(!state.contains(secret), "{secret} leaked to disk");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passkey_login_falls_back_to_master_password() {
+    let (mock, server) = setup();
+    let (mut v, dir) = new_vault();
+    let needs_password = LoginOutcome::MasterPassword { email: EMAIL.into() };
+
+    // The platform or authenticator has no PRF support, or the PRF result is not the right one
+    for prf in [None, Some([7; 32])] {
+        let key = FakeKey { prf, ..Default::default() };
+        assert_eq!(v.login_passkey(&server, key).await.unwrap(), needs_password);
+        assert_eq!(v.status().state, "loggedOut");
+    }
+    // The passkey is not set up for encryption
+    mock.lock().unwrap().prf_option = None;
+    let key = FakeKey { prf: Some(PRF), ..Default::default() };
+    assert_eq!(v.login_passkey(&server, key.clone()).await.unwrap(), needs_password);
+
+    // Locking discards the half-finished login
+    v.lock();
+    assert!(v.login_passkey_password(PASSWORD).await.is_err());
+
+    assert_eq!(v.login_passkey(&server, key).await.unwrap(), needs_password);
+    assert!(matches!(v.login_passkey_password("wrong").await, Err(Error::InvalidPassword)));
+    assert_eq!(v.status().state, "loggedOut");
+    v.login_passkey_password(PASSWORD).await.unwrap();
+    assert_eq!(v.status().state, "unlocked");
+    v.sync().await.unwrap();
+    assert_eq!(&*v.field_value("c1", "password").unwrap(), "old-pass");
+    assert!(v.login_passkey_password(PASSWORD).await.is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passkey_login_refusals() {
+    let (mock, server) = setup();
+    let (mut v, dir) = new_vault();
+    let key = FakeKey { prf: Some(PRF), ..Default::default() };
+
+    let cancelled = FakeKey { cancel: true, ..key.clone() };
+    let err = v.login_passkey(&server, cancelled).await.unwrap_err();
+    assert_eq!(err.to_string(), "Passkey login was cancelled");
+
+    // A server may not ask for another site's passkey: the authenticator is never touched
+    let uses = key.uses.load(Ordering::SeqCst);
+    mock.lock().unwrap().rp_id = Some("vault.bitwarden.com".into());
+    assert!(v.login_passkey(&server, key.clone()).await.unwrap_err().to_string().contains("does not match"));
+    assert_eq!(key.uses.load(Ordering::SeqCst), uses);
+
+    mock.lock().unwrap().rp_id = None;
+    let err = v.login_passkey(&server, key).await.unwrap_err();
+    assert_eq!(err.to_string(), "This server does not support logging in with a passkey");
+
+    assert_eq!(mock.lock().unwrap().token_calls, 0);
+    assert_eq!(v.status().state, "loggedOut");
     let _ = std::fs::remove_dir_all(dir);
 }

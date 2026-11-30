@@ -18,7 +18,8 @@ export type LoginRequest = {
 export type LoginOutcome =
   | { status: 'success' }
   | { status: 'twoFactor'; providers: number[] }
-  | { status: 'newDevice' };
+  | { status: 'newDevice' }
+  | { status: 'masterPassword'; email: string };
 
 export type ItemSummary = {
   id: string;
@@ -92,6 +93,9 @@ export const api = {
     invoke<LoginOutcome>('login_two_factor', { provider, code, remember }),
   loginNewDevice: (otp: string) => invoke<LoginOutcome>('login_new_device', { otp }),
   sendTwoFactorEmail: () => invoke<void>('send_two_factor_email'),
+  passkeyAvailable: () => invoke<boolean>('passkey_available'),
+  loginPasskey: (server: string) => invoke<LoginOutcome>('login_passkey', { server }),
+  loginPasskeyPassword: (password: string) => invoke<void>('login_passkey_password', { password }),
   unlock: (password: string) => invoke<void>('unlock', { password }),
   lock: () => invoke<void>('lock'),
   logout: () => invoke<void>('logout'),
