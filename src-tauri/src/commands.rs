@@ -1,0 +1,250 @@
+//! Tauri IPC commands. Thin wrappers around [`Vault`] plus clipboard handling.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
+use zeroize::Zeroizing;
+
+use crate::crypto::sha256_b64;
+use crate::error::{Error, Result};
+use crate::generator::{self, PasswordOptions};
+use crate::models::{EditItem, ItemDetail, VaultView};
+use crate::totp::TotpCode;
+use crate::util::now_secs;
+use crate::vault::{LoginOutcome, LoginRequest, Settings, Status, Vault};
+
+pub struct AppState {
+    pub vault: tokio::sync::Mutex<Vault>,
+    pub clip: Arc<Clip>,
+    pub last_activity: AtomicU64,
+}
+
+impl AppState {
+    pub fn new(vault: Vault) -> Self {
+        AppState { vault: tokio::sync::Mutex::new(vault), clip: Arc::new(Clip::default()), last_activity: AtomicU64::new(now_secs()) }
+    }
+
+    fn touch(&self) {
+        self.last_activity.store(now_secs(), Ordering::Relaxed);
+    }
+}
+
+/// Clipboard access. The instance is kept alive because on Linux (X11/Wayland)
+/// the copied data is only served while it exists.
+#[derive(Default)]
+pub struct Clip {
+    cb: Mutex<Option<arboard::Clipboard>>,
+    generation: AtomicU64,
+}
+
+impl Clip {
+    fn with<T>(&self, f: impl FnOnce(&mut arboard::Clipboard) -> std::result::Result<T, arboard::Error>) -> Result<T> {
+        let mut guard = self.cb.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(arboard::Clipboard::new().map_err(|e| Error::msg(format!("Clipboard unavailable: {e}")))?);
+        }
+        f(guard.as_mut().expect("initialised")).map_err(|e| Error::msg(format!("Clipboard error: {e}")))
+    }
+
+    fn set_secret(&self, text: &str) -> Result<()> {
+        self.with(|cb| {
+            let set = cb.set();
+            #[cfg(windows)]
+            let set = {
+                use arboard::SetExtWindows;
+                set.exclude_from_history().exclude_from_cloud()
+            };
+            #[cfg(target_os = "macos")]
+            let set = {
+                use arboard::SetExtApple;
+                set.exclude_from_history()
+            };
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let set = {
+                use arboard::SetExtLinux;
+                set.exclude_from_history()
+            };
+            set.text(text.to_string())
+        })
+    }
+
+    /// Copy and schedule clearing, unless the user copied something else meanwhile.
+    fn copy(self: &Arc<Self>, text: &str, clear_after: u32) -> Result<()> {
+        self.set_secret(text)?;
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if clear_after > 0 {
+            let clip = Arc::clone(self);
+            let expected = sha256_b64(text.as_bytes());
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(clear_after as u64)).await;
+                if clip.generation.load(Ordering::SeqCst) == generation {
+                    let _ = clip.with(|cb| match cb.get_text() {
+                        Ok(cur) if sha256_b64(cur.as_bytes()) == expected => cb.clear(),
+                        _ => Ok(()),
+                    });
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+type S<'a> = State<'a, AppState>;
+
+#[tauri::command]
+pub async fn status(st: S<'_>) -> Result<Status> {
+    Ok(st.vault.lock().await.status())
+}
+
+#[tauri::command]
+pub async fn login(st: S<'_>, request: LoginRequest) -> Result<LoginOutcome> {
+    st.touch();
+    st.vault.lock().await.login(request).await
+}
+
+#[tauri::command]
+pub async fn login_two_factor(st: S<'_>, provider: u8, code: String, remember: bool) -> Result<LoginOutcome> {
+    st.touch();
+    st.vault.lock().await.login_two_factor(provider, &code, remember).await
+}
+
+#[tauri::command]
+pub async fn login_new_device(st: S<'_>, otp: String) -> Result<LoginOutcome> {
+    st.touch();
+    st.vault.lock().await.login_new_device(&otp).await
+}
+
+#[tauri::command]
+pub async fn send_two_factor_email(st: S<'_>) -> Result<()> {
+    st.vault.lock().await.send_two_factor_email().await
+}
+
+#[tauri::command]
+pub async fn unlock(st: S<'_>, password: String) -> Result<()> {
+    let password = Zeroizing::new(password);
+    st.touch();
+    st.vault.lock().await.unlock(&password).await
+}
+
+#[tauri::command]
+pub async fn lock(st: S<'_>) -> Result<()> {
+    st.vault.lock().await.lock();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn logout(st: S<'_>) -> Result<()> {
+    st.vault.lock().await.logout()
+}
+
+#[tauri::command]
+pub async fn sync(st: S<'_>) -> Result<VaultView> {
+    st.touch();
+    st.vault.lock().await.sync().await
+}
+
+#[tauri::command]
+pub async fn vault_view(st: S<'_>) -> Result<VaultView> {
+    st.touch();
+    st.vault.lock().await.view()
+}
+
+#[tauri::command]
+pub async fn item_detail(st: S<'_>, id: String) -> Result<ItemDetail> {
+    st.touch();
+    st.vault.lock().await.detail(&id)
+}
+
+#[tauri::command]
+pub async fn reveal_field(st: S<'_>, id: String, field: String) -> Result<String> {
+    st.touch();
+    Ok(st.vault.lock().await.field_value(&id, &field)?.to_string())
+}
+
+#[tauri::command]
+pub async fn copy_field(st: S<'_>, id: String, field: String) -> Result<()> {
+    st.touch();
+    let (value, secs) = {
+        let v = st.vault.lock().await;
+        (v.field_value(&id, &field)?, v.settings().clipboard_seconds)
+    };
+    st.clip.copy(&value, secs)
+}
+
+#[tauri::command]
+pub async fn copy_text(st: S<'_>, text: String) -> Result<()> {
+    let text = Zeroizing::new(text);
+    let secs = st.vault.lock().await.settings().clipboard_seconds;
+    st.clip.copy(&text, secs)
+}
+
+#[tauri::command]
+pub async fn get_totp(st: S<'_>, id: String) -> Result<TotpCode> {
+    st.vault.lock().await.totp(&id)
+}
+
+#[tauri::command]
+pub async fn unlock_reprompt(st: S<'_>, id: String, password: String) -> Result<()> {
+    let password = Zeroizing::new(password);
+    st.touch();
+    st.vault.lock().await.unlock_reprompt(&id, &password).await
+}
+
+#[tauri::command]
+pub async fn edit_item(st: S<'_>, id: String) -> Result<EditItem> {
+    st.touch();
+    st.vault.lock().await.edit_data(&id)
+}
+
+#[tauri::command]
+pub async fn save_item(st: S<'_>, item: EditItem) -> Result<String> {
+    st.touch();
+    st.vault.lock().await.save_item(item).await
+}
+
+#[tauri::command]
+pub async fn delete_item(st: S<'_>, id: String, permanent: bool) -> Result<()> {
+    st.touch();
+    st.vault.lock().await.delete_item(&id, permanent).await
+}
+
+#[tauri::command]
+pub async fn restore_item(st: S<'_>, id: String) -> Result<()> {
+    st.touch();
+    st.vault.lock().await.restore_item(&id).await
+}
+
+#[tauri::command]
+pub async fn create_folder(st: S<'_>, name: String) -> Result<String> {
+    st.touch();
+    st.vault.lock().await.create_folder(&name).await
+}
+
+#[tauri::command]
+pub fn generate_password(options: PasswordOptions) -> Result<String> {
+    generator::generate_password(&options)
+}
+
+#[tauri::command]
+pub async fn save_settings(st: S<'_>, settings: Settings) -> Result<()> {
+    st.vault.lock().await.set_settings(settings)
+}
+
+#[tauri::command]
+pub fn touch(st: S<'_>) {
+    st.touch();
+}
+
+#[tauri::command]
+pub fn open_url(app: AppHandle, url: String) -> Result<()> {
+    let url = url.trim();
+    let url = if url.contains("://") { url.to_string() } else { format!("https://{url}") };
+    let parsed = url::Url::parse(&url).map_err(|_| Error::msg("Invalid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(Error::msg("Only http(s) links can be opened"));
+    }
+    app.opener().open_url(parsed.as_str(), None::<&str>).map_err(|e| Error::msg(e.to_string()))
+}

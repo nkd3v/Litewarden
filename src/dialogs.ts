@@ -1,0 +1,234 @@
+import { api, errText, PasswordOptions, Settings, Status } from './ipc';
+import { busy, h, icon, Icons, modal, toast } from './dom';
+
+export function confirmDialog(title: string, message: string, ok = 'OK', danger = false): Promise<boolean> {
+  return new Promise((resolve) => {
+    let result = false;
+    modal(
+      title,
+      (close) => [
+        h('p', null, message),
+        h(
+          'div',
+          { class: 'dialog-actions' },
+          h('button', { type: 'button', onclick: close }, 'Cancel'),
+          h('button', { type: 'button', class: danger ? 'danger' : 'primary', onclick: () => ((result = true), close()) }, ok),
+        ),
+      ],
+      () => resolve(result),
+    );
+  });
+}
+
+export function promptDialog(title: string, label: string, opts: { password?: boolean; submit?: string } = {}): Promise<string | null> {
+  return new Promise((resolve) => {
+    let result: string | null = null;
+    modal(title, (close) => {
+      const input = h('input', { type: opts.password ? 'password' : 'text', id: 'prompt-input', required: true, autocomplete: 'off' });
+      const form = h(
+        'form',
+        null,
+        h('div', { class: 'field' }, h('label', { for: 'prompt-input' }, label), input),
+        h(
+          'div',
+          { class: 'dialog-actions' },
+          h('button', { type: 'button', onclick: close }, 'Cancel'),
+          h('button', { type: 'submit', class: 'primary' }, opts.submit ?? 'OK'),
+        ),
+      );
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        result = input.value;
+        close();
+      });
+      return form;
+    }, () => resolve(result));
+  });
+}
+
+/** Ask for the master password before showing a protected item. */
+export async function repromptDialog(id: string): Promise<boolean> {
+  for (;;) {
+    const pw = await promptDialog('Master password re-prompt', 'This item is protected. Enter your master password.', {
+      password: true,
+      submit: 'Confirm',
+    });
+    if (pw === null) return false;
+    try {
+      await api.unlockReprompt(id, pw);
+      return true;
+    } catch (e) {
+      toast(errText(e), 'error');
+    }
+  }
+}
+
+const GEN_KEY = 'litewarden.generator';
+const defaults: PasswordOptions = {
+  length: 20,
+  uppercase: true,
+  lowercase: true,
+  numbers: true,
+  special: true,
+  avoidAmbiguous: false,
+  minNumbers: 1,
+  minSpecial: 1,
+};
+
+function loadGen(): PasswordOptions {
+  try {
+    return { ...defaults, ...JSON.parse(localStorage.getItem(GEN_KEY) ?? '{}') };
+  } catch {
+    return { ...defaults };
+  }
+}
+
+function colorize(pw: string) {
+  return pw.split('').map((c) => h('span', { class: /[0-9]/.test(c) ? 'ch-num' : /[A-Za-z]/.test(c) ? '' : 'ch-sym' }, c));
+}
+
+export function generatorDialog(use?: (pw: string) => void) {
+  const o = loadGen();
+  let current = '';
+  modal('Password generator', (close) => {
+    const out = h('div', { class: 'gen-output mono', 'aria-live': 'polite' });
+    const lenValue = h('span', { class: 'gen-len' }, String(o.length));
+    const length = h('input', { type: 'range', min: 5, max: 128, value: o.length, id: 'gen-length' });
+    const check = (key: keyof PasswordOptions, label: string) => {
+      const input = h('input', { type: 'checkbox', checked: o[key] as boolean });
+      input.addEventListener('change', () => {
+        (o as any)[key] = input.checked;
+        regen();
+      });
+      return h('label', { class: 'check' }, input, label);
+    };
+    const num = (key: 'minNumbers' | 'minSpecial', label: string) => {
+      const input = h('input', { type: 'number', min: 0, max: 9, value: o[key], class: 'num' });
+      input.addEventListener('change', () => {
+        o[key] = Math.max(0, Math.min(9, Number(input.value) || 0));
+        regen();
+      });
+      return h('label', { class: 'check' }, label, input);
+    };
+    const regen = async () => {
+      try {
+        current = await api.generatePassword(o);
+        out.replaceChildren(...colorize(current));
+        localStorage.setItem(GEN_KEY, JSON.stringify(o));
+      } catch (e) {
+        out.textContent = errText(e);
+        current = '';
+      }
+    };
+    length.addEventListener('input', () => {
+      o.length = Number(length.value);
+      lenValue.textContent = length.value;
+      regen();
+    });
+    regen();
+    return [
+      h(
+        'div',
+        { class: 'gen-row' },
+        out,
+        h('button', { type: 'button', class: 'icon-btn', title: 'Regenerate', 'aria-label': 'Regenerate', onclick: regen }, icon(Icons.refresh)),
+      ),
+      h('div', { class: 'field' }, h('label', { for: 'gen-length' }, 'Length ', lenValue), length),
+      h(
+        'div',
+        { class: 'gen-options' },
+        check('uppercase', 'A-Z'),
+        check('lowercase', 'a-z'),
+        check('numbers', '0-9'),
+        check('special', '!@#$%^&*'),
+        check('avoidAmbiguous', 'Avoid ambiguous characters'),
+        num('minNumbers', 'Minimum numbers'),
+        num('minSpecial', 'Minimum special'),
+      ),
+      h(
+        'div',
+        { class: 'dialog-actions' },
+        h(
+          'button',
+          {
+            type: 'button',
+            onclick: () => current && api.copyText(current).then(() => toast('Password copied'), (e) => toast(errText(e), 'error')),
+          },
+          'Copy',
+        ),
+        use &&
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'primary',
+              onclick: () => {
+                if (current) use(current);
+                close();
+              },
+            },
+            'Use password',
+          ),
+      ),
+    ];
+  });
+}
+
+export function settingsDialog(status: Status, onLogout: () => void) {
+  const s: Settings = { ...status.settings };
+  modal('Settings', (close) => {
+    const lock = h(
+      'select',
+      { id: 'lock-min' },
+      [1, 5, 15, 30, 60, 240, 0].map((m) =>
+        h('option', { value: m, selected: m === s.lockMinutes }, m === 0 ? 'Never' : m < 60 ? `${m} minute${m > 1 ? 's' : ''}` : `${m / 60} hour${m > 60 ? 's' : ''}`),
+      ),
+    );
+    const clip = h(
+      'select',
+      { id: 'clip-sec' },
+      [10, 20, 30, 60, 120, 300, 0].map((v) =>
+        h('option', { value: v, selected: v === s.clipboardSeconds }, v === 0 ? 'Never' : v < 60 ? `${v} seconds` : `${v / 60} minute${v > 60 ? 's' : ''}`),
+      ),
+    );
+    const save = h('button', { type: 'button', class: 'primary' }, 'Save');
+    save.addEventListener('click', () =>
+      busy(save, 'Saving…', async () => {
+        s.lockMinutes = Number(lock.value);
+        s.clipboardSeconds = Number(clip.value);
+        await api.saveSettings(s);
+        status.settings = s;
+        toast('Settings saved');
+        close();
+      }),
+    );
+    return [
+      h('div', { class: 'field' }, h('label', { for: 'lock-min' }, 'Lock after inactivity'), lock),
+      h('div', { class: 'field' }, h('label', { for: 'clip-sec' }, 'Clear clipboard after'), clip),
+      h(
+        'div',
+        { class: 'account-box' },
+        h('div', null, h('div', { class: 'muted small' }, 'Logged in as'), h('strong', null, status.email ?? ''), h('div', { class: 'muted small' }, status.server ?? '')),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'danger',
+            onclick: async () => {
+              close();
+              if (await confirmDialog('Log out', 'Log out of this account? The local encrypted cache will be removed.', 'Log out', true)) {
+                await api.logout();
+                onLogout();
+              }
+            },
+          },
+          'Log out',
+        ),
+      ),
+      h('p', { class: 'muted small' }, `Litewarden ${__APP_VERSION__} · Independent client, not affiliated with Bitwarden Inc.`),
+      h('div', { class: 'dialog-actions' }, h('button', { type: 'button', onclick: close }, 'Cancel'), save),
+    ];
+  });
+}
+
+declare const __APP_VERSION__: string;

@@ -1,0 +1,74 @@
+pub mod api;
+mod commands;
+pub mod crypto;
+pub mod error;
+pub mod generator;
+pub mod models;
+pub mod totp;
+pub mod util;
+pub mod vault;
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use tauri::{Emitter, Manager};
+
+use commands::AppState;
+
+/// Background task that locks the vault after the configured idle time.
+fn spawn_auto_lock(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let st = app.state::<AppState>();
+            let idle = util::now_secs().saturating_sub(st.last_activity.load(Ordering::Relaxed));
+            let mut vault = st.vault.lock().await;
+            let minutes = vault.settings().lock_minutes as u64;
+            if vault.is_unlocked() && minutes > 0 && idle >= minutes * 60 {
+                vault.lock();
+                let _ = app.emit("vault-locked", ());
+            }
+        }
+    });
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            app.manage(AppState::new(vault::Vault::load(dir)?));
+            spawn_auto_lock(app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::status,
+            commands::login,
+            commands::login_two_factor,
+            commands::login_new_device,
+            commands::send_two_factor_email,
+            commands::unlock,
+            commands::lock,
+            commands::logout,
+            commands::sync,
+            commands::vault_view,
+            commands::item_detail,
+            commands::reveal_field,
+            commands::copy_field,
+            commands::copy_text,
+            commands::get_totp,
+            commands::unlock_reprompt,
+            commands::edit_item,
+            commands::save_item,
+            commands::delete_item,
+            commands::restore_item,
+            commands::create_folder,
+            commands::generate_password,
+            commands::save_settings,
+            commands::touch,
+            commands::open_url,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Litewarden");
+}

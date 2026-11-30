@@ -1,2 +1,88 @@
 # Litewarden
-Lightweight, fast-starting Bitwarden/Vaultwarden-compatible desktop password manager built with Tauri
+
+A lightweight, fast-starting desktop password manager for **Bitwarden** and **Vaultwarden** accounts, built with [Tauri 2](https://tauri.app).
+
+Litewarden is an independent alternative to the official [Bitwarden desktop client](https://github.com/bitwarden/clients). It shares no code with it and is **not affiliated with Bitwarden Inc.** It uses the system webview instead of bundling Chromium, keeps all cryptography in Rust, and ships a framework-free UI of about 15 KB gzipped.
+
+## Features
+
+- Log in to bitwarden.com, bitwarden.eu or any self-hosted Bitwarden/Vaultwarden server
+- Master password login with PBKDF2-SHA256 or Argon2id, plus personal API key login
+- Two-step login: authenticator app, email and YubiKey OTP, with "remember this device"; new-device email verification
+- Offline unlock from an encrypted local cache, auto-lock after inactivity, lock with Ctrl+L
+- Browse logins, cards, identities, secure notes and SSH keys; filter by type, folder, organization, favorites and trash
+- Instant search over names, usernames and websites; a virtualised list handles vaults with thousands of items
+- Live TOTP codes (otpauth://, Base32 and Steam Guard)
+- Copy to clipboard with auto-clear; copied secrets are excluded from clipboard history and cloud clipboard where the OS supports it
+- Master password re-prompt for protected items
+- Create and edit logins and secure notes; edit name, notes, folder, favorite and custom fields of any item type; move to trash, restore and delete forever; create folders
+- Organization items, including per-item cipher keys
+- Password generator
+- Light and dark themes that follow the OS
+
+### Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl/Cmd+F | Search |
+| ↑ / ↓ | Move through the list |
+| Ctrl/Cmd+U | Copy username of the selected item |
+| Ctrl/Cmd+P | Copy password |
+| Ctrl/Cmd+T | Copy TOTP code |
+| Ctrl/Cmd+N | New item |
+| Ctrl/Cmd+L | Lock |
+
+## Security model
+
+- **Keys never reach the webview.** Key derivation, decryption and encryption happen in Rust (`src-tauri/src/crypto.rs`). The UI receives item names and non-secret fields. Passwords, card numbers, hidden fields and TOTP secrets are sent only when you reveal them, and are copied to the clipboard directly from Rust.
+- **Nothing usable is stored in plaintext.** The local cache is the server's encrypted sync data. Access and refresh tokens (and the API key, if used) are encrypted with your vault key, so a stolen data directory is no more useful than the encrypted vault itself.
+- **KDF downgrade protection.** Litewarden refuses PBKDF2 below 5,000 iterations and weak Argon2 parameters.
+- **Strict CSP** with no remote content, no inline scripts and a frozen prototype; the webview is given only the event permission.
+- Ciphers use Bitwarden's standard formats: AES-256-CBC + HMAC-SHA256 (EncString type 2) and RSA-OAEP for organization keys. Unit tests check the implementation against vectors generated independently with Node.js `crypto` (`src-tauri/tests/vectors.mjs`).
+
+Data is stored in the OS app-data directory (`%APPDATA%\app.litewarden.desktop` on Windows, `~/Library/Application Support/app.litewarden.desktop` on macOS, `~/.local/share/app.litewarden.desktop` on Linux).
+
+## Building
+
+Prerequisites: [Rust](https://rustup.rs) (stable), Node.js 20+ and pnpm, plus the [Tauri system dependencies](https://tauri.app/start/prerequisites/) for your OS (WebView2 on Windows, which ships with Windows 10/11; `webkit2gtk-4.1` and OpenSSL dev packages on Linux).
+
+```sh
+pnpm install
+pnpm tauri dev          # run in development
+pnpm tauri build        # release build and installers (MSI/NSIS, DMG/app, deb/rpm/AppImage)
+```
+
+### Tests
+
+```sh
+pnpm build                          # the Rust crate embeds dist/
+cd src-tauri && cargo test          # crypto vectors, TOTP RFC 6238, generator, end-to-end mock-server flow
+```
+
+`tests/flow.rs` runs the vault core against an in-process mock of the Bitwarden API. It covers login with 2FA, sync with token refresh, organization keys, re-prompt, edit with password history, create, trash, lock/unlock from cache, and a check that no secrets reach disk in plaintext.
+
+### UI preview without a server
+
+`pnpm dev` and open http://localhost:1420 in a browser. Outside Tauri, a mock backend with sample data is used: log in with anything, the 2FA code is `123456`, and the unlock password is `password`. The mock is only included in development builds.
+
+## Compatibility notes
+
+- Bitwarden's servers accept only their own client identifiers, so Litewarden identifies itself as the `desktop` client type and registers as a device named "Litewarden".
+- If bitwarden.com asks for a captcha, use API key login.
+- Not supported yet: SSO and key-connector accounts, FIDO2/WebAuthn and Duo two-step login, passkeys, attachments, Sends, collection management, creating organization items, and the newer XChaCha20 (type 7) encryption.
+
+## Project layout
+
+```
+src/                  TypeScript UI (no framework)
+  main.ts             routing between login / lock / vault
+  auth.ts vault.ts editor.ts dialogs.ts
+  ipc.ts              typed wrappers for the Rust commands
+  mock.ts             dev-only fake backend
+src-tauri/src/
+  crypto.rs           KDFs, EncString, RSA
+  api.rs              Bitwarden REST client
+  vault.rs            account state, login, sync, item operations (UI-independent)
+  commands.rs         Tauri commands, clipboard
+  totp.rs generator.rs models.rs util.rs
+```

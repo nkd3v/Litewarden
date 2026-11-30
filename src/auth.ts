@@ -1,0 +1,219 @@
+import { api, errText, LoginOutcome, Status } from './ipc';
+import { busy, clear, h, icon, Icons, toast } from './dom';
+import { confirmDialog } from './dialogs';
+
+const PROVIDERS: Record<number, string> = {
+  0: 'Authenticator app',
+  1: 'Email',
+  3: 'YubiKey OTP',
+};
+
+function brand(subtitle: string) {
+  return h(
+    'div',
+    { class: 'brand' },
+    h('div', { class: 'brand-mark' }, icon(Icons.shield)),
+    h('h1', null, 'Litewarden'),
+    h('p', { class: 'muted' }, subtitle),
+  );
+}
+
+function passwordInput(id: string, placeholder: string, autocomplete: string) {
+  const input = h('input', { id, type: 'password', required: true, autocomplete, placeholder, spellcheck: 'false' });
+  const toggle = h('button', {
+    type: 'button',
+    class: 'icon-btn inset',
+    title: 'Show / hide',
+    'aria-label': 'Show or hide password',
+    onclick: () => {
+      input.type = input.type === 'password' ? 'text' : 'password';
+      clear(toggle, icon(input.type === 'password' ? Icons.eye : Icons.eyeOff));
+    },
+  }, icon(Icons.eye));
+  return { input, wrap: h('div', { class: 'input-wrap' }, input, toggle) };
+}
+
+export function renderLogin(root: HTMLElement, done: () => void) {
+  const region = h(
+    'select',
+    { id: 'region' },
+    h('option', { value: 'https://vault.bitwarden.com' }, 'bitwarden.com'),
+    h('option', { value: 'https://vault.bitwarden.eu' }, 'bitwarden.eu'),
+    h('option', { value: 'custom' }, 'Self-hosted / Vaultwarden'),
+  );
+  const serverUrl = h('input', { id: 'server', type: 'url', placeholder: 'https://vault.example.com', autocomplete: 'url' });
+  const serverRow = h('div', { class: 'field hidden' }, h('label', { for: 'server' }, 'Server URL'), serverUrl);
+  region.addEventListener('change', () => serverRow.classList.toggle('hidden', region.value !== 'custom'));
+
+  const email = h('input', { id: 'email', type: 'email', required: true, autocomplete: 'username', placeholder: 'you@example.com' });
+  const pw = passwordInput('password', 'Master password', 'current-password');
+  const clientId = h('input', { id: 'client-id', placeholder: 'user.xxxxxxxx-…', autocomplete: 'off', spellcheck: 'false' });
+  const clientSecret = h('input', { id: 'client-secret', type: 'password', autocomplete: 'off' });
+  const apiKey = h(
+    'details',
+    { class: 'disclosure' },
+    h('summary', null, 'Log in with personal API key'),
+    h('p', { class: 'muted small' }, 'Avoids captcha and new-device checks. Find it in the web vault under Settings → Security → Keys.'),
+    h('div', { class: 'field' }, h('label', { for: 'client-id' }, 'client_id'), clientId),
+    h('div', { class: 'field' }, h('label', { for: 'client-secret' }, 'client_secret'), clientSecret),
+  );
+  const submit = h('button', { class: 'primary block', type: 'submit' }, 'Log in');
+  const err = h('p', { class: 'error', role: 'alert' });
+
+  const form = h(
+    'form',
+    { class: 'card auth' },
+    brand('A lightweight Bitwarden-compatible client'),
+    h('div', { class: 'field' }, h('label', { for: 'region' }, 'Server'), region),
+    serverRow,
+    h('div', { class: 'field' }, h('label', { for: 'email' }, 'Email'), email),
+    h('div', { class: 'field' }, h('label', { for: 'password' }, 'Master password'), pw.wrap),
+    apiKey,
+    err,
+    submit,
+  );
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    err.textContent = '';
+    busy(submit, 'Logging in…', async () => {
+      try {
+        const outcome = await api.login({
+          server: region.value === 'custom' ? serverUrl.value : region.value,
+          email: email.value,
+          password: pw.input.value,
+          clientId: clientId.value || undefined,
+          clientSecret: clientSecret.value || undefined,
+        });
+        pw.input.value = '';
+        handle(outcome);
+      } catch (ex) {
+        err.textContent = errText(ex);
+      }
+    });
+  });
+
+  const handle = (o: LoginOutcome) => {
+    if (o.status === 'success') return done();
+    if (o.status === 'twoFactor') return renderTwoFactor(root, o.providers, handle, () => renderLogin(root, done));
+    renderNewDevice(root, handle, () => renderLogin(root, done));
+  };
+
+  clear(root, h('main', { class: 'center' }, form));
+  email.focus();
+}
+
+function renderTwoFactor(root: HTMLElement, providers: number[], handle: (o: LoginOutcome) => void, back: () => void) {
+  const usable = providers.filter((p) => p in PROVIDERS);
+  if (!usable.length) {
+    toast('Your account only has two-step methods Litewarden cannot use (e.g. FIDO2/Duo). Use an authenticator, email or API key login.', 'error');
+    return back();
+  }
+  const select = h('select', { id: 'provider' }, usable.map((p) => h('option', { value: p }, PROVIDERS[p])));
+  const code = h('input', { id: 'code', inputmode: 'numeric', autocomplete: 'one-time-code', required: true, placeholder: 'Code' });
+  const remember = h('input', { id: 'remember', type: 'checkbox' });
+  const sendEmail = h('button', { type: 'button', class: 'link' }, 'Send code by email');
+  const err = h('p', { class: 'error', role: 'alert' });
+  const submit = h('button', { class: 'primary block', type: 'submit' }, 'Continue');
+  const syncEmail = () => sendEmail.classList.toggle('hidden', select.value !== '1');
+  select.addEventListener('change', syncEmail);
+  sendEmail.addEventListener('click', () =>
+    api.sendTwoFactorEmail().then(() => toast('Verification email sent'), (e) => (err.textContent = errText(e))),
+  );
+  const form = h(
+    'form',
+    { class: 'card auth' },
+    brand('Two-step verification'),
+    h('div', { class: 'field' }, h('label', { for: 'provider' }, 'Method'), select),
+    h('div', { class: 'field' }, h('label', { for: 'code' }, 'Verification code'), code),
+    sendEmail,
+    h('label', { class: 'check' }, remember, 'Remember this device'),
+    err,
+    submit,
+    h('button', { type: 'button', class: 'link', onclick: back }, 'Back'),
+  );
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    err.textContent = '';
+    busy(submit, 'Verifying…', () =>
+      api.loginTwoFactor(Number(select.value), code.value, remember.checked).then(handle, (ex) => (err.textContent = errText(ex))),
+    );
+  });
+  syncEmail();
+  clear(root, h('main', { class: 'center' }, form));
+  code.focus();
+}
+
+function renderNewDevice(root: HTMLElement, handle: (o: LoginOutcome) => void, back: () => void) {
+  const code = h('input', { id: 'otp', autocomplete: 'one-time-code', required: true, placeholder: 'Code from email' });
+  const err = h('p', { class: 'error', role: 'alert' });
+  const submit = h('button', { class: 'primary block', type: 'submit' }, 'Continue');
+  const form = h(
+    'form',
+    { class: 'card auth' },
+    brand('Verify this device'),
+    h('p', { class: 'muted' }, 'Bitwarden sent a verification code to your email because this is a new device.'),
+    h('div', { class: 'field' }, h('label', { for: 'otp' }, 'Verification code'), code),
+    err,
+    submit,
+    h('button', { type: 'button', class: 'link', onclick: back }, 'Back'),
+  );
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    busy(submit, 'Verifying…', () => api.loginNewDevice(code.value).then(handle, (ex) => (err.textContent = errText(ex))));
+  });
+  clear(root, h('main', { class: 'center' }, form));
+  code.focus();
+}
+
+export function renderLock(root: HTMLElement, status: Status, done: () => void, loggedOut: () => void) {
+  const pw = passwordInput('password', 'Master password', 'current-password');
+  const err = h('p', { class: 'error', role: 'alert' });
+  const submit = h('button', { class: 'primary block', type: 'submit' }, 'Unlock');
+  const host = (() => {
+    try {
+      return new URL(status.server ?? '').host;
+    } catch {
+      return status.server ?? '';
+    }
+  })();
+  const form = h(
+    'form',
+    { class: 'card auth' },
+    brand('Your vault is locked'),
+    h('p', { class: 'account-line' }, h('strong', null, status.email ?? ''), h('span', { class: 'muted' }, ` on ${host}`)),
+    h('div', { class: 'field' }, h('label', { for: 'password' }, 'Master password'), pw.wrap),
+    err,
+    submit,
+    h(
+      'button',
+      {
+        type: 'button',
+        class: 'link',
+        onclick: async () => {
+          if (await confirmDialog('Log out', 'Log out of this account? The local encrypted cache will be removed.', 'Log out', true)) {
+            await api.logout();
+            loggedOut();
+          }
+        },
+      },
+      'Log out',
+    ),
+  );
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    err.textContent = '';
+    busy(submit, 'Unlocking…', async () => {
+      try {
+        await api.unlock(pw.input.value);
+        pw.input.value = '';
+        done();
+      } catch (ex) {
+        err.textContent = errText(ex);
+        pw.input.select();
+      }
+    });
+  });
+  clear(root, h('main', { class: 'center' }, form));
+  pw.input.focus();
+}
