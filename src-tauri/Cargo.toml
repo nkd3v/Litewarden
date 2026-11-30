@@ -2,6 +2,9 @@
 name = "litewarden"
 version = "0.1.0"
 description = "Lightweight Bitwarden-compatible password manager"
+authors = ["nkd3v"]
+license-file = "../License.txt"
+repository = "https://github.com/nkd3v/Litewarden"
 edition = "2021"
 rust-version = "1.82"
 

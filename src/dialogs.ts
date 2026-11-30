@@ -225,10 +225,16 @@ export function settingsDialog(status: Status, onLogout: () => void) {
           'Log out',
         ),
       ),
-      h('p', { class: 'muted small' }, `Litewarden ${__APP_VERSION__} · Independent client, not affiliated with Bitwarden Inc.`),
+      h(
+        'p',
+        { class: 'muted small about' },
+        `Litewarden ${__APP_VERSION__}, Copyright (C) nkd3v. GPLv3 with a FLOSS exception. Not affiliated with Bitwarden, Inc. `,
+        h('button', { type: 'button', class: 'link small', onclick: () => api.openUrl(REPO_URL).catch((e) => toast(errText(e), 'error')) }, 'github.com/nkd3v/Litewarden'),
+      ),
       h('div', { class: 'dialog-actions' }, h('button', { type: 'button', onclick: close }, 'Cancel'), save),
     ];
   });
 }
 
 declare const __APP_VERSION__: string;
+const REPO_URL = 'https://github.com/nkd3v/Litewarden';

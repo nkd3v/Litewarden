@@ -3,6 +3,8 @@
   "private": true,
   "version": "0.1.0",
   "description": "Lightweight, fast-starting Bitwarden-compatible password manager built with Tauri",
+  "license": "SEE LICENSE IN License.txt",
+  "repository": "github:nkd3v/Litewarden",
   "type": "module",
   "scripts": {
     "dev": "vite",

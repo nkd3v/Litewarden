@@ -30,6 +30,8 @@
     "active": true,
     "targets": "all",
     "category": "Utility",
+    "copyright": "Copyright (C) nkd3v. Licensed under GPLv3 with a FLOSS exception.",
+    "publisher": "nkd3v",
     "shortDescription": "Lightweight Bitwarden-compatible password manager",
     "icon": [
       "icons/32x32.png",
