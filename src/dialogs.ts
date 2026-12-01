@@ -1,4 +1,5 @@
-import { api, errText, PasswordOptions, Settings, Status } from './ipc';
+import { api, Backup, errText, PasswordOptions, Settings, Status } from './ipc';
+import { describeBackup, describeTransfers } from './vault';
 import { busy, h, icon, Icons, modal, toast } from './dom';
 
 export function confirmDialog(title: string, message: string, ok = 'OK', danger = false): Promise<boolean> {
@@ -174,7 +175,7 @@ export function generatorDialog(use?: (pw: string) => void) {
   });
 }
 
-export function settingsDialog(status: Status, onLogout: () => void) {
+export function settingsDialog(status: Status, onLogout: () => void, backup?: Backup | null) {
   const s: Settings = { ...status.settings };
   modal('Settings', (close) => {
     const lock = h(
@@ -226,6 +227,40 @@ export function settingsDialog(status: Status, onLogout: () => void) {
         close();
       }),
     );
+    const second = status.second;
+    const secondBox = second
+      ? h(
+          'div',
+          { class: 'account-box' },
+          h('div', null, h('div', { class: 'muted small' }, 'Second account'), h('strong', null, second.email), h('div', { class: 'muted small' }, second.server), backup && h('div', { class: backup.error ? 'error small' : 'muted small' }, describeBackup(backup)), backup && describeTransfers(backup).map((t) => h('div', { class: 'muted small' }, t))),
+          h(
+            'button',
+            {
+              type: 'button',
+              onclick: async () => {
+                close();
+                const message = `Stop backing up with ${second.email}? Nothing is deleted on either server.`;
+                if (await confirmDialog('Remove second account', message, 'Remove')) {
+                  await api.removeSecondAccount();
+                  onLogout();
+                }
+              },
+            },
+            'Remove',
+          ),
+        )
+      : h(
+          'button',
+          {
+            type: 'button',
+            class: 'block',
+            onclick: () => {
+              close();
+              window.dispatchEvent(new Event('add-account'));
+            },
+          },
+          'Add a second account for backup',
+        );
     return [
       h('div', { class: 'field' }, h('label', { for: 'lock-min' }, 'Lock after inactivity'), lock),
       h('div', { class: 'field' }, h('label', { for: 'clip-sec' }, 'Clear clipboard after'), clip),
@@ -241,7 +276,7 @@ export function settingsDialog(status: Status, onLogout: () => void) {
             class: 'danger',
             onclick: async () => {
               close();
-              if (await confirmDialog('Log out', 'Log out of this account? The local encrypted cache will be removed.', 'Log out', true)) {
+              if (await confirmDialog('Log out', second ? 'Log out of both accounts? The local encrypted caches will be removed.' : 'Log out of this account? The local encrypted cache will be removed.', 'Log out', true)) {
                 await api.logout();
                 onLogout();
               }
@@ -250,6 +285,7 @@ export function settingsDialog(status: Status, onLogout: () => void) {
           'Log out',
         ),
       ),
+      secondBox,
       h(
         'p',
         { class: 'muted small about' },

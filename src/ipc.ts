@@ -9,6 +9,8 @@ export type Status = {
   settings: Settings;
   /** Windows Hello or Touch ID is turned on for this account. */
   quickUnlock: boolean;
+  /** A second account that backs up the first, and is backed up by it. */
+  second?: { email: string; server: string; unlocked: boolean } | null;
 };
 export type LoginRequest = {
   server: string;
@@ -32,7 +34,11 @@ export type SyncProgress =
   | { stage: 'requesting' }
   /** Bytes received, of `total` if the server says. */
   | { stage: 'downloading'; received: number; total: number | null }
-  | { stage: 'decrypting'; done: number; total: number };
+  | { stage: 'decrypting'; done: number; total: number }
+  /** One of two accounts has synced: what there is to show so far. */
+  | { stage: 'partial'; view: VaultView }
+  /** Changes copied from one account to the other. */
+  | { stage: 'mirroring'; done: number; total: number };
 
 export type ItemSummary = {
   id: string;
@@ -53,7 +59,13 @@ export type VaultView = {
   folders: NamedRef[];
   organizations: NamedRef[];
   lastSync: number;
+  /** Trouble with one of two accounts that did not stop the rest. */
+  warnings: string[];
+  /** How the last backup between two accounts went, since unlocking. */
+  backup?: Backup | null;
 };
+export type Backup = { error?: string | null; at: number; skipped: number; servers: Transfer[] };
+export type Transfer = { host: string; downloadMs?: number | null; uploadMs: number; uploaded: number };
 export type RowKind = 'text' | 'password' | 'uri' | 'totp' | 'multiline' | 'boolean';
 export type Row = { key: string; label: string; value?: string | null; secret: boolean; kind: RowKind };
 export type ItemDetail = {
@@ -70,6 +82,8 @@ export type ItemDetail = {
   creationDate?: string | null;
   passwordHistory: number;
   rows: Row[];
+  /** The servers holding the item, when two accounts are signed in. */
+  servers: string[];
 };
 export type EditField = { name: string; value: string; kind: number; linkedId?: number | null };
 export type EditItem = {
@@ -122,6 +136,10 @@ export const api = {
   enableQuickUnlock: () => invoke<void>('enable_quick_unlock'),
   disableQuickUnlock: () => invoke<void>('disable_quick_unlock'),
   quickUnlock: () => invoke<void>('quick_unlock'),
+  /** The next login adds a second account. */
+  addAccount: () => invoke<void>('add_account'),
+  cancelAddAccount: () => invoke<void>('cancel_add_account'),
+  removeSecondAccount: () => invoke<void>('remove_second_account'),
   lock: () => invoke<void>('lock'),
   logout: () => invoke<void>('logout'),
   sync: (onProgress: (p: SyncProgress) => void) => {

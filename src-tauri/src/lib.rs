@@ -3,6 +3,7 @@ mod commands;
 pub mod crypto;
 pub mod error;
 pub mod generator;
+pub mod mirror;
 pub mod models;
 pub mod passkey;
 pub mod quick_unlock;
@@ -24,10 +25,12 @@ fn spawn_auto_lock(app: tauri::AppHandle) {
             tokio::time::sleep(Duration::from_secs(10)).await;
             let st = app.state::<AppState>();
             let idle = util::now_secs().saturating_sub(st.last_activity.load(Ordering::Relaxed));
-            let mut vault = st.vault.lock().await;
-            let minutes = vault.settings().lock_minutes as u64;
-            if vault.is_unlocked() && minutes > 0 && idle >= minutes * 60 {
-                vault.lock();
+            let (minutes, unlocked) = {
+                let vault = st.accounts.first().lock().await;
+                (vault.settings().lock_minutes as u64, vault.is_unlocked())
+            };
+            if unlocked && minutes > 0 && idle >= minutes * 60 {
+                st.accounts.lock().await;
                 let _ = app.emit("vault-locked", ());
             }
         }
@@ -40,7 +43,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
-            app.manage(AppState::new(vault::Vault::load(dir)?));
+            app.manage(AppState::new(mirror::Accounts::load(dir)?));
             spawn_auto_lock(app.handle().clone());
             Ok(())
         })
@@ -80,6 +83,9 @@ pub fn run() {
             commands::save_settings,
             commands::touch,
             commands::open_url,
+            commands::add_account,
+            commands::cancel_add_account,
+            commands::remove_second_account,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Litewarden");

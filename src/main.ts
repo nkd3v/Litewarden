@@ -16,6 +16,15 @@ async function route() {
   else teardown = renderVault(root, status, route);
 }
 
+// Asked for in Settings
+async function addAccount() {
+  const status = await api.status();
+  await api.addAccount();
+  teardown?.();
+  teardown = null;
+  renderLogin(root, route, { status, cancel: route });
+}
+
 // Report user activity (throttled) so the backend can auto-lock when idle.
 let lastPing = 0;
 const activity = () => {
@@ -39,6 +48,7 @@ async function start() {
   }
   window.addEventListener('keydown', activity, true);
   window.addEventListener('pointerdown', activity, true);
+  window.addEventListener('add-account', () => addAccount());
   await onLocked(() => route());
   await route();
 }

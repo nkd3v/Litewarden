@@ -11,6 +11,7 @@ use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL
 use base64::Engine;
 use litewarden_lib::crypto::{self, Kdf, SymKey};
 use litewarden_lib::error::Error;
+use litewarden_lib::mirror::Accounts;
 use litewarden_lib::models::EditItem;
 use litewarden_lib::passkey::{Assertion, AssertionRequest, Authenticator};
 use litewarden_lib::vault::{sync_shared, LoginOutcome, LoginRequest, SyncProgress, Vault};
@@ -45,6 +46,9 @@ struct Mock {
     reject_passkey: bool,
     /// How long the next sync takes to arrive.
     sync_delay_ms: u64,
+    /// Everything fails, as when the server is unreachable.
+    down: bool,
+    created: u32,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -52,6 +56,9 @@ type Shared = Arc<Mutex<Mock>>;
 fn route(m: &mut Mock, method: &str, path: &str, headers: &HashMap<String, String>, body: &[u8]) -> (u16, Value) {
     let form: HashMap<String, String> = url::form_urlencoded::parse(body).into_owned().collect();
     let json_body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    if m.down {
+        return (503, json!({ "message": "server is down" }));
+    }
     if path == "/identity/accounts/prelogin" {
         return (200, json!({ "kdf": 0, "kdfIterations": KDF.iterations }));
     }
@@ -143,11 +150,30 @@ fn route(m: &mut Mock, method: &str, path: &str, headers: &HashMap<String, Strin
                 "folders": m.folders, "ciphers": m.ciphers, "object": "sync"
             }),
         ),
+        // As Vaultwarden does: a cipher must say whose key encrypted it
+        ("POST" | "PUT", p) if p.starts_with("/api/ciphers") && !body.is_empty() && json_body["encryptedFor"] != "user-1" => (422, Value::Null),
         ("PUT", p) if p.starts_with("/api/ciphers/") && p.ends_with("/delete") => {
             let id = &p["/api/ciphers/".len()..p.len() - "/delete".len()];
             let c = m.ciphers.iter_mut().find(|c| c["id"] == id).unwrap();
             c["deletedDate"] = "2026-01-01T00:00:00Z".into();
             (200, Value::Null)
+        }
+        ("PUT", p) if p.starts_with("/api/ciphers/") && p.ends_with("/restore") => {
+            let id = &p["/api/ciphers/".len()..p.len() - "/restore".len()];
+            let c = m.ciphers.iter_mut().find(|c| c["id"] == id).unwrap();
+            c["deletedDate"] = Value::Null;
+            (200, c.clone())
+        }
+        ("DELETE", p) if p.starts_with("/api/ciphers/") => {
+            let id = &p["/api/ciphers/".len()..];
+            m.ciphers.retain(|c| c["id"] != id);
+            (200, Value::Null)
+        }
+        ("POST", "/api/folders") => {
+            let mut folder = json_body;
+            folder["id"] = format!("folder-{}", m.folders.len()).into();
+            m.folders.push(folder.clone());
+            (200, folder)
         }
         ("PUT", p) if p.starts_with("/api/ciphers/") => {
             let id = p["/api/ciphers/".len()..].to_string();
@@ -158,13 +184,14 @@ fn route(m: &mut Mock, method: &str, path: &str, headers: &HashMap<String, Strin
             let mut c = json_body;
             c.as_object_mut().unwrap().remove("lastKnownRevisionDate");
             c["id"] = id.into();
-            c["revisionDate"] = format!("2026-02-0{}T00:00:00Z", m.revision).into();
+            c["revisionDate"] = format!("2026-02-{:02}T00:00:00Z", m.revision).into();
             m.ciphers[old] = c.clone();
             (200, c)
         }
         ("POST", "/api/ciphers") => {
             let mut c = json_body;
-            c["id"] = format!("new-{}", m.ciphers.len()).into();
+            m.created += 1;
+            c["id"] = format!("new-{}-{}", m.ciphers.len(), m.created).into();
             c["revisionDate"] = "2026-03-01T00:00:00Z".into();
             m.ciphers.push(c.clone());
             (200, c)
@@ -254,6 +281,8 @@ fn setup() -> (Shared, String) {
         prf_option: Some(prf_option),
         reject_passkey: false,
         sync_delay_ms: 0,
+        down: false,
+        created: 0,
     };
     let state = Arc::new(Mutex::new(mock));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -569,4 +598,210 @@ async fn vault_stays_usable_during_a_slow_sync() {
     assert!(matches!(sync.await.unwrap(), Err(Error::Locked)));
     assert!(!vault.lock().await.is_unlocked());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------- two accounts ----------
+
+async fn log_in(accounts: &Accounts, server: &str) {
+    let req = LoginRequest { server: server.into(), email: EMAIL.into(), password: PASSWORD.into(), ..Default::default() };
+    let mut v = accounts.login_target().lock().await;
+    v.login(req).await.unwrap();
+    let outcome = v.login_two_factor(0, "123456", false).await.unwrap();
+    drop(v);
+    accounts.after_login(&outcome).await.unwrap();
+}
+
+/// The names of the items one server holds, trashed ones marked.
+async fn on_server(server: &str) -> Vec<String> {
+    let (mut v, dir) = new_vault();
+    let req = LoginRequest { server: server.into(), email: EMAIL.into(), password: PASSWORD.into(), ..Default::default() };
+    v.login(req).await.unwrap();
+    v.login_two_factor(0, "123456", false).await.unwrap();
+    let mut names: Vec<String> =
+        v.sync().await.unwrap().items.into_iter().map(|i| if i.deleted { format!("-{}", i.name) } else { i.name }).collect();
+    names.sort();
+    let _ = std::fs::remove_dir_all(dir);
+    names
+}
+
+fn new_item(name: &str, password: &str) -> EditItem {
+    EditItem { kind: 1, name: name.into(), username: "alice".into(), password: password.into(), ..Default::default() }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_accounts_back_each_other_up() {
+    let (first, a) = setup();
+    let (second, b) = setup();
+    let dir = std::env::temp_dir().join(format!("litewarden-test-{}", uuid::Uuid::new_v4()));
+    let accounts = Accounts::load(dir.clone()).unwrap();
+    log_in(&accounts, &a).await;
+
+    // Only the second server has this item, in a folder of its own
+    {
+        let (mut v, other_dir) = new_vault();
+        let req = LoginRequest { server: b.clone(), email: EMAIL.into(), password: PASSWORD.into(), ..Default::default() };
+        v.login(req).await.unwrap();
+        v.login_two_factor(0, "123456", false).await.unwrap();
+        v.sync().await.unwrap();
+        let folder = v.create_folder("Servers").await.unwrap();
+        v.save_item(EditItem { folder_id: Some(folder), ..new_item("Only on B", "bee") }).await.unwrap();
+        let _ = std::fs::remove_dir_all(other_dir);
+    }
+
+    accounts.begin_add().await.unwrap();
+    log_in(&accounts, &b).await;
+    assert!(accounts.status().await.second.unwrap().unlocked);
+
+    // The server that answers first is shown while the other still downloads
+    first.lock().unwrap().sync_delay_ms = 1500;
+    let mut partials = Vec::new();
+    let view = accounts
+        .sync(&mut |p| {
+            if let SyncProgress::Partial { view } = p {
+                partials.push(view)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(partials.len(), 2);
+    assert!(partials[0].items.iter().any(|i| i.name == "Only on B"), "the quicker server was not shown first");
+
+    // Equal items are shown once, and the missing one is copied with its folder
+    let names: Vec<&str> = view.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["GitHub", "Only on B", "Shared DB", "Shared DB", "Visa", "Wifi"]);
+    let backup = view.backup.as_ref().expect("backup result");
+    assert!(backup.error.is_none() && backup.skipped > 0, "{backup:?}");
+    // The first server was made slow to answer, and had the missing item written to it
+    let [one, two] = &backup.servers[..] else { panic!("{backup:?}") };
+    assert!(one.download_ms.unwrap() >= 1500 && two.download_ms.unwrap() < 1500, "{backup:?}");
+    assert!(one.uploaded > 0, "{backup:?}");
+    assert!(view.warnings.iter().any(|w| w.contains("not backed up")), "{:?}", view.warnings);
+    assert_eq!(on_server(&a).await, ["GitHub", "Only on B", "Shared DB", "Visa", "Wifi"]);
+    let copied = view.items.iter().find(|i| i.name == "Only on B").unwrap();
+    assert!(view.folders.iter().any(|f| Some(&f.id) == copied.folder_id.as_ref() && f.name == "Servers"));
+    assert_eq!(&*accounts.field_value(&copied.id, "password").await.unwrap(), "bee");
+    assert_eq!(accounts.detail(&copied.id).await.unwrap().servers.len(), 2);
+
+    // Nothing left to do the second time
+    let writes = || {
+        let a = {
+            let m = first.lock().unwrap();
+            (m.revision, m.created)
+        };
+        (a, second.lock().unwrap().created)
+    };
+    let before = writes();
+    accounts.sync(&mut |_| {}).await.unwrap();
+    assert_eq!(writes(), before);
+
+    // Create, edit, trash, restore and delete reach both
+    let id = accounts.save_item(new_item("Router", "one")).await.unwrap();
+    assert!(on_server(&b).await.contains(&"Router".to_string()));
+    let mut item = accounts.edit_data(&id).await.unwrap();
+    item.password = "two".into();
+    item.name = "Router (home)".into();
+    accounts.save_item(item).await.unwrap();
+    assert!(on_server(&b).await.contains(&"Router (home)".to_string()));
+    accounts.delete_item(&id, false).await.unwrap();
+    assert!(on_server(&b).await.contains(&"-Router (home)".to_string()));
+    accounts.restore_item(&id).await.unwrap();
+    assert!(on_server(&b).await.contains(&"Router (home)".to_string()));
+    accounts.delete_item(&id, true).await.unwrap();
+    for server in [&a, &b] {
+        assert!(!on_server(server).await.iter().any(|n| n.contains("Router")));
+    }
+
+    // Keys are not stored in the clear, and unlocking opens both
+    accounts.lock().await;
+    assert!(accounts.view().await.is_err());
+    let links = std::fs::read_to_string(dir.join("mirror.json")).unwrap();
+    assert!(links.starts_with("2.") && !links.contains('{'));
+    // An older Litewarden sharing the folder rewrites the state with only what it knows
+    let state_file = dir.join("state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+    let known = ["server", "email", "name", "kdf", "userKey", "privateKey", "tokens", "quickUnlock"];
+    state["account"].as_object_mut().unwrap().retain(|k, _| known.contains(&k.as_str()));
+    std::fs::write(&state_file, state.to_string()).unwrap();
+    let accounts = Accounts::load(dir.clone()).unwrap();
+    accounts.first().lock().await.unlock(PASSWORD).await.unwrap();
+    accounts.open_second().await;
+    assert!(accounts.status().await.second.unwrap().unlocked);
+    assert!(accounts.view().await.unwrap().items.iter().any(|i| i.name == "Only on B"));
+
+    // A server that is down does not hide the other, and nothing is changed
+    second.lock().unwrap().down = true;
+    let view = accounts.sync(&mut |_| {}).await.unwrap();
+    assert!(view.items.iter().any(|i| i.name == "GitHub"));
+    assert!(view.warnings.iter().any(|w| w.contains("server is down")), "{:?}", view.warnings);
+    let error = view.backup.and_then(|b| b.error).expect("failure stays visible");
+    assert!(error.contains("server is down"), "{error}");
+    let servers = accounts.view().await.unwrap().backup.unwrap().servers;
+    assert!(servers[0].download_ms.is_some() && servers[1].download_ms.is_none(), "{servers:?}");
+    // It is still there after the warning was shown once
+    assert!(accounts.report().await.unwrap().backup.unwrap().error.is_some());
+    second.lock().unwrap().down = false;
+    assert!(accounts.sync(&mut |_| {}).await.unwrap().backup.unwrap().error.is_none());
+
+    // Removing the second account leaves both servers as they are
+    accounts.remove_second().await.unwrap();
+    assert!(accounts.status().await.second.is_none() && !dir.join("mirror.json").exists());
+    assert!(on_server(&b).await.contains(&"Only on B".to_string()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_made_elsewhere_are_carried_over() {
+    let (_first, a) = setup();
+    let (_second, b) = setup();
+    let dir = std::env::temp_dir().join(format!("litewarden-test-{}", uuid::Uuid::new_v4()));
+    let accounts = Accounts::load(dir.clone()).unwrap();
+    log_in(&accounts, &a).await;
+    accounts.begin_add().await.unwrap();
+    log_in(&accounts, &b).await;
+    accounts.sync(&mut |_| {}).await.unwrap();
+
+    // Another client, talking to the first server only
+    let (mut web, web_dir) = new_vault();
+    let req = LoginRequest { server: a.clone(), email: EMAIL.into(), password: PASSWORD.into(), ..Default::default() };
+    web.login(req).await.unwrap();
+    web.login_two_factor(0, "123456", false).await.unwrap();
+    web.sync().await.unwrap();
+    let mut item = web.edit_data("c1").unwrap();
+    item.password = "changed-in-web".into();
+    web.save_item(item).await.unwrap();
+    web.delete_item("c2", true).await.unwrap();
+
+    let view = accounts.sync(&mut |_| {}).await.unwrap();
+    // The edit is copied; the item deleted for good only moves to the other trash
+    assert!(on_server(&b).await.contains(&"-Wifi".to_string()));
+    assert!(view.items.iter().any(|i| i.name == "Wifi" && i.deleted));
+    let mut check = Vault::load(web_dir.join("b")).unwrap();
+    let req = LoginRequest { server: b.clone(), email: EMAIL.into(), password: PASSWORD.into(), ..Default::default() };
+    check.login(req).await.unwrap();
+    check.login_two_factor(0, "123456", false).await.unwrap();
+    check.sync().await.unwrap();
+    assert_eq!(&*check.field_value("c1", "password").unwrap(), "changed-in-web");
+    assert_eq!(&*check.field_value("c1", "field:0").unwrap(), "4242");
+    assert_eq!(check.detail("c1").unwrap().password_history, 1);
+
+    // Changed on both since the last sync: the newer wins, the older is kept
+    let mut item = check.edit_data("c1").unwrap();
+    item.password = "from-b".into();
+    check.save_item(item).await.unwrap();
+    web.sync().await.unwrap();
+    for password in ["from-a", "from-a-again"] {
+        let mut item = web.edit_data("c1").unwrap();
+        item.password = password.into();
+        web.save_item(item).await.unwrap();
+    }
+    accounts.sync(&mut |_| {}).await.unwrap();
+    let view = accounts.sync(&mut |_| {}).await.unwrap();
+    assert_eq!(&*accounts.field_value("c1", "password").await.unwrap(), "from-a-again");
+    let older = view.items.iter().find(|i| i.name.starts_with("GitHub (conflict from ")).expect("older copy kept");
+    assert_eq!(&*accounts.field_value(&older.id, "password").await.unwrap(), "from-b");
+    for server in [&a, &b] {
+        assert!(on_server(server).await.iter().any(|n| n.starts_with("GitHub (conflict from ")));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(web_dir);
 }

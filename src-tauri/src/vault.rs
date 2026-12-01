@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use reqwest::Method;
 use rsa::RsaPrivateKey;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use zeroize::Zeroizing;
 
 use crate::api::{self, Api, Device, TokenOutcome};
@@ -18,6 +18,9 @@ use crate::models::*;
 use crate::passkey::{self, Authenticator};
 use crate::totp::{Totp, TotpCode};
 use crate::util::{camelize, ci, iso_now, now_secs};
+
+mod portable;
+pub use portable::{Entry, Portable};
 
 const STATE_FILE: &str = "state.json";
 const CACHE_FILE: &str = "cache.json";
@@ -77,7 +80,7 @@ struct Tokens {
 }
 
 /// What a running sync is doing.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "stage", rename_all = "camelCase")]
 pub enum SyncProgress {
     /// Waiting for the server, which may take a while to assemble a large vault.
@@ -86,6 +89,10 @@ pub enum SyncProgress {
     Downloading { received: u64, total: Option<u64> },
     /// Items decrypted so far.
     Decrypting { done: usize, total: usize },
+    /// One of two accounts has synced: what there is to show so far.
+    Partial { view: VaultView },
+    /// Changes copied from one account to the other.
+    Mirroring { done: usize, total: usize },
 }
 
 /// Encrypted sync data as returned by the server (only ids, dates and flags are plaintext).
@@ -959,7 +966,7 @@ impl Vault {
 
     pub fn view(&self) -> Result<VaultView> {
         let s = self.session()?;
-        Ok(VaultView { items: s.summaries.clone(), folders: s.folders.clone(), organizations: s.orgs.clone(), last_sync: s.cache.last_sync })
+        Ok(VaultView { items: s.summaries.clone(), folders: s.folders.clone(), organizations: s.orgs.clone(), last_sync: s.cache.last_sync, warnings: vec![], backup: None })
     }
 
     pub fn detail(&self, id: &str) -> Result<ItemDetail> {
@@ -988,6 +995,7 @@ impl Vault {
             creation_date: c.creation_date.clone(),
             password_history: c.password_history.as_ref().map_or(0, Vec::len),
             rows,
+            servers: vec![],
         })
     }
 
@@ -1084,6 +1092,7 @@ impl Vault {
         let enc = |v: &str| -> Result<Value> {
             Ok(if v.is_empty() { Value::Null } else { Value::String(crypto::encrypt_str(v, &key)?) })
         };
+        body["encryptedFor"] = s.user_id();
         body["name"] = enc(item.name.trim())?;
         body["notes"] = enc(&item.notes)?;
         body["favorite"] = item.favorite.into();

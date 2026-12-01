@@ -33,7 +33,10 @@ function passwordInput(id: string, placeholder: string, autocomplete: string) {
   return { input, wrap: h('div', { class: 'input-wrap' }, input, toggle) };
 }
 
-export function renderLogin(root: HTMLElement, done: () => void) {
+/** Signing in to a second account, next to the one with `status`. */
+export type Adding = { status: Status; cancel: () => void };
+
+export function renderLogin(root: HTMLElement, done: () => void, adding?: Adding) {
   const region = h(
     'select',
     { id: 'region' },
@@ -43,6 +46,11 @@ export function renderLogin(root: HTMLElement, done: () => void) {
   );
   const serverUrl = h('input', { id: 'server', type: 'url', placeholder: 'https://vault.example.com', autocomplete: 'url' });
   const serverRow = h('div', { class: 'field hidden' }, h('label', { for: 'server' }, 'Server URL'), serverUrl);
+  // The other kind of server than the first account's is the likely choice
+  if (adding && /\/\/vault\.bitwarden\.(com|eu)$/.test(adding.status.server ?? '')) {
+    region.value = 'custom';
+    serverRow.classList.remove('hidden');
+  }
   region.addEventListener('change', () => serverRow.classList.toggle('hidden', region.value !== 'custom'));
 
   const email = h('input', { id: 'email', type: 'email', required: true, autocomplete: 'username', placeholder: 'you@example.com' });
@@ -66,7 +74,13 @@ export function renderLogin(root: HTMLElement, done: () => void) {
   const form = h(
     'form',
     { class: 'card auth' },
-    brand('A lightweight Bitwarden-compatible client'),
+    brand(adding ? 'Add a second account' : 'A lightweight Bitwarden-compatible client'),
+    adding &&
+      h(
+        'p',
+        { class: 'muted small' },
+        `Both accounts back each other up: items missing from one are copied to the other, including into ${adding.status.email}, and later changes are made on both.`,
+      ),
     h('div', { class: 'field' }, h('label', { for: 'region' }, 'Server'), region),
     serverRow,
     h('div', { class: 'field' }, h('label', { for: 'email' }, 'Email'), email),
@@ -76,6 +90,7 @@ export function renderLogin(root: HTMLElement, done: () => void) {
     submit,
     passkey,
     phone,
+    adding && h('button', { type: 'button', class: 'link', onclick: adding.cancel }, 'Cancel'),
   );
   const show = () => clear(root, h('main', { class: 'center' }, form));
 
@@ -138,9 +153,13 @@ export function renderLogin(root: HTMLElement, done: () => void) {
 
   const handle = (o: LoginOutcome) => {
     if (o.status === 'success') return done();
-    const back = () => renderLogin(root, done);
+    const back = () => renderLogin(root, done, adding);
     if (o.status === 'twoFactor') return renderTwoFactor(root, o.providers, handle, back);
-    if (o.status === 'masterPassword') return renderPasskeyPassword(root, o.email, done, back);
+    if (o.status === 'masterPassword') {
+      // Locking discards the half-finished login, but would also lock the first account
+      const discard = () => (adding ? api.cancelAddAccount().then(api.addAccount) : api.lock()).then(back);
+      return renderPasskeyPassword(root, o.email, done, discard);
+    }
     renderNewDevice(root, handle, back);
   };
 
@@ -294,8 +313,7 @@ function renderPasskeyPassword(root: HTMLElement, email: string, done: () => voi
     h('div', { class: 'field' }, h('label', { for: 'password' }, 'Master password'), pw.wrap),
     err,
     submit,
-    // Locking discards the half-finished login.
-    h('button', { type: 'button', class: 'link', onclick: () => api.lock().then(back) }, 'Back'),
+    h('button', { type: 'button', class: 'link', onclick: back }, 'Back'),
   );
   form.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -332,6 +350,7 @@ export function renderLock(root: HTMLElement, status: Status, done: () => void, 
     { class: 'card auth' },
     brand('Your vault is locked'),
     h('p', { class: 'account-line' }, h('strong', null, status.email ?? ''), h('span', { class: 'muted' }, ` on ${host}`)),
+    status.second && h('p', { class: 'muted small center-text' }, `Also unlocks ${status.second.email} on ${new URL(status.second.server).host}`),
     h('div', { class: 'field' }, h('label', { for: 'password' }, 'Master password'), pw.wrap),
     err,
     submit,
@@ -342,7 +361,7 @@ export function renderLock(root: HTMLElement, status: Status, done: () => void, 
         type: 'button',
         class: 'link',
         onclick: async () => {
-          if (await confirmDialog('Log out', 'Log out of this account? The local encrypted cache will be removed.', 'Log out', true)) {
+          if (await confirmDialog('Log out', status.second ? 'Log out of both accounts? The local encrypted caches will be removed.' : 'Log out of this account? The local encrypted cache will be removed.', 'Log out', true)) {
             await api.logout();
             loggedOut();
           }
