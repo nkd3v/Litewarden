@@ -10,6 +10,8 @@ const now = () => new Date().toISOString();
 let state: Status['state'] = 'loggedOut';
 const settings = { lockMinutes: 15, clipboardSeconds: 30 };
 let quickUnlock = false;
+let second: Status['second'] = null;
+let adding = false;
 const folders = [
   { id: 'f-work', name: 'Work' },
   { id: 'f-home', name: 'Personal' },
@@ -57,7 +59,15 @@ function rows(it: Item): Row[] {
 }
 
 const summary = ({ fields: _f, notes: _n, revisionDate: _r, ...s }: Item): ItemSummary => s;
-const viewOf = () => ({ items: items.map(summary).sort((a, b) => a.name.localeCompare(b.name)), folders, organizations, lastSync: Date.now() / 1000 });
+const viewOf = () => ({ items: items.map(summary).sort((a, b) => a.name.localeCompare(b.name)), folders, organizations, lastSync: Date.now() / 1000, warnings: [], backup: second && { error: null, at: Date.now() / 1000, skipped: 0, servers: [
+  { host: 'vault.bitwarden.com', downloadMs: 3240, uploadMs: 0, uploaded: 0 },
+  { host: 'vault.example.com', downloadMs: 410, uploadMs: 84_300, uploaded: 1101 },
+] } });
+const finishLogin = () => {
+  if (adding) second = { email: 'alice@example.com', server: 'https://vault.example.com', unlocked: true };
+  adding = false;
+  state = 'unlocked';
+};
 const find = (id: string) => {
   const it = items.find((i) => i.id === id);
   if (!it) throw 'Item not found';
@@ -76,17 +86,27 @@ export async function installMock() {
   mockIPC(async (cmd, args: any) => {
     switch (cmd) {
       case 'status':
-        return { state, email: 'alice@example.com', server: 'https://vault.bitwarden.com', settings, quickUnlock };
+        adding = false;
+        return { state, email: 'alice@example.com', server: 'https://vault.bitwarden.com', settings, quickUnlock, second };
+      case 'add_account':
+        adding = true;
+        return null;
+      case 'cancel_add_account':
+        adding = false;
+        return null;
+      case 'remove_second_account':
+        second = null;
+        return null;
       case 'login':
         await wait(400);
         if (!args.request.password) throw 'Email and master password are required';
         return { status: 'twoFactor', providers: [0, 1] };
       case 'login_two_factor':
         if (args.code.replace(/\s/g, '') !== '123456') throw 'Two-step token is invalid. Try again.';
-        state = 'unlocked';
+        finishLogin();
         return { status: 'success' };
       case 'login_new_device':
-        state = 'unlocked';
+        finishLogin();
         return { status: 'success' };
       case 'send_two_factor_email':
         return null;
@@ -112,7 +132,7 @@ export async function installMock() {
         await step(1500);
         args.progress.onmessage({ stage: 'confirm' });
         await step(2000);
-        state = 'unlocked';
+        finishLogin();
         return { status: 'success' };
       }
       case 'cancel_passkey_phone':
@@ -121,7 +141,7 @@ export async function installMock() {
       case 'login_passkey_password':
         await wait(300);
         if (args.password !== 'password') throw 'Invalid master password';
-        state = 'unlocked';
+        finishLogin();
         return null;
       case 'unlock':
         await wait(300);
@@ -145,6 +165,7 @@ export async function installMock() {
         return null;
       case 'logout':
         synced = false;
+        second = null;
         quickUnlock = false;
         state = 'loggedOut';
         return null;
@@ -161,10 +182,17 @@ export async function installMock() {
           await wait(150);
         }
         synced = true;
+        if (second) {
+          send({ stage: 'partial', view: viewOf() });
+          for (let i = 0; i <= 4; i++) {
+            send({ stage: 'mirroring', done: i * 3, total: 12 });
+            await wait(200);
+          }
+        }
         return viewOf();
       }
       case 'vault_view':
-        return synced ? viewOf() : { items: [], folders: [], organizations: [], lastSync: 0 };
+        return synced ? viewOf() : { items: [], folders: [], organizations: [], lastSync: 0, warnings: [] };
       case 'item_detail': {
         const it = find(args.id);
         const d: ItemDetail = {
@@ -172,6 +200,7 @@ export async function installMock() {
           reprompt: it.reprompt && !unlockedReprompt.has(it.id), editable: !it.organizationId, folderId: it.folderId,
           organizationId: it.organizationId, revisionDate: it.revisionDate, creationDate: '2024-05-01T10:00:00Z', passwordHistory: 0,
           rows: rows(it).map((r) => ({ ...r, value: r.secret ? null : r.value })),
+          servers: second ? ['vault.bitwarden.com', 'vault.example.com'] : [],
         };
         return d;
       }

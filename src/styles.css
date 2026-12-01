@@ -167,6 +167,12 @@ input.num { width: 64px !important; }
 .sync-panel { display: flex; flex-direction: column; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
 .sync-bar { width: min(220px, 100%); height: 6px; accent-color: var(--accent); }
 .list-info { font-variant-numeric: tabular-nums; }
+.list-status { min-width: 0; }
+.transfers { font-variant-numeric: tabular-nums; }
+.transfers div { overflow-wrap: anywhere; }
+.backup-info { color: var(--muted); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.backup-info:empty { display: none; }
+.backup-info.error { color: var(--danger); min-height: 0; }
 .list-foot { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px 4px 14px; border-top: 1px solid var(--border); }
 .row {
   position: absolute; left: 0; right: 0; height: 54px; display: flex; align-items: center; gap: 12px;

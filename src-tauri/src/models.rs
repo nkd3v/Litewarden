@@ -110,7 +110,7 @@ pub struct PasswordHistory {
 
 // ---------- view models ----------
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemSummary {
     pub id: String,
@@ -126,20 +126,48 @@ pub struct ItemSummary {
     pub uris: Vec<String>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct NamedRef {
     pub id: String,
     pub name: String,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultView {
     pub items: Vec<ItemSummary>,
     pub folders: Vec<NamedRef>,
     pub organizations: Vec<NamedRef>,
     pub last_sync: u64,
+    /// Trouble with one of two accounts that did not stop the rest.
+    pub warnings: Vec<String>,
+    /// How the last backup between two accounts went, since unlocking.
+    pub backup: Option<Backup>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Backup {
+    /// Why the accounts may differ. `None`: they agree.
+    pub error: Option<String>,
+    pub at: u64,
+    /// Items that are never copied.
+    pub skipped: usize,
+    /// How long each account's transfers took, the first account's first.
+    pub servers: Vec<Transfer>,
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Transfer {
+    pub host: String,
+    /// The last sync's download. `None`: it did not arrive.
+    pub download_ms: Option<u64>,
+    /// Time spent writing to this server in the last backup.
+    pub upload_ms: u64,
+    /// Changes written to it in that time.
+    pub uploaded: usize,
 }
 
 /// One displayable field of an item. Secret values are withheld from the UI
@@ -171,6 +199,8 @@ pub struct ItemDetail {
     pub creation_date: Option<String>,
     pub password_history: usize,
     pub rows: Vec<Row>,
+    /// The servers holding the item, when two accounts are signed in.
+    pub servers: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

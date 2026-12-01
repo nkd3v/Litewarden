@@ -1,4 +1,4 @@
-import { api, EditItem, errText, ItemDetail, ItemSummary, Kind, Row, Status, SyncProgress, VaultView } from './ipc';
+import { api, Backup, EditItem, errText, ItemDetail, ItemSummary, Kind, Row, Status, SyncProgress, VaultView } from './ipc';
 import { clear, h, icon, iconButton, Icons, toast } from './dom';
 import { confirmDialog, generatorDialog, promptDialog, repromptDialog, settingsDialog } from './dialogs';
 import { renderEditor } from './editor';
@@ -40,10 +40,29 @@ function formatDate(iso?: string | null) {
   return isNaN(+d) ? '' : d.toLocaleString();
 }
 
+/** The last backup in words. */
+export function describeBackup(b: Backup): string {
+  if (b.error) return `Not backed up. ${b.error}`;
+  const time = new Date(b.at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const skipped = b.skipped ? `, except ${b.skipped.toLocaleString()} item${b.skipped === 1 ? '' : 's'}` : '';
+  return `Backed up at ${time}${skipped}`;
+}
+
+const seconds = (ms: number) => `${(ms / 1000).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} s`;
+
+/** How long each server's download and upload took, a line each. */
+export function describeTransfers(b: Backup): string[] {
+  return b.servers.map((t) => {
+    const down = t.downloadMs == null ? 'download failed' : `download ${seconds(t.downloadMs)}`;
+    const up = t.uploadMs || t.uploaded ? `upload ${seconds(t.uploadMs)} (${t.uploaded.toLocaleString()})` : 'nothing to upload';
+    return `${t.host}: ${down}, ${up}`;
+  });
+}
+
 const size = (bytes: number) => (bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
 
 /** A sync step in words; `fraction` is left out when the amount of work is unknown. */
-function describeSync(p: SyncProgress): { label: string; detail: string; fraction?: number } {
+function describeSync(p: Exclude<SyncProgress, { stage: 'partial' }>): { label: string; detail: string; fraction?: number } {
   switch (p.stage) {
     case 'requesting':
       return { label: 'Contacting server…', detail: '' };
@@ -59,11 +78,17 @@ function describeSync(p: SyncProgress): { label: string; detail: string; fractio
         detail: `${p.done.toLocaleString()} of ${p.total.toLocaleString()}`,
         fraction: p.total ? p.done / p.total : 1,
       };
+    case 'mirroring':
+      return {
+        label: 'Backing up…',
+        detail: `${p.done.toLocaleString()} of ${p.total.toLocaleString()}`,
+        fraction: p.total ? p.done / p.total : 1,
+      };
   }
 }
 
 export function renderVault(root: HTMLElement, status: Status, reroute: () => void): () => void {
-  let view: VaultView = { items: [], folders: [], organizations: [], lastSync: 0 };
+  let view: VaultView = { items: [], folders: [], organizations: [], lastSync: 0, warnings: [] };
   let filter: Filter = { t: 'all' };
   let query = '';
   let filtered: ItemSummary[] = [];
@@ -72,7 +97,7 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
   let syncing = false;
   // Set once this screen is gone, so a sync still running then stays quiet
   let closed = false;
-  let progress: SyncProgress | null = null;
+  let progress: Exclude<SyncProgress, { stage: 'partial' }> | null = null;
   let syncError = '';
 
   // ---------- layout ----------
@@ -93,7 +118,11 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
   const syncBar = h('progress', { class: 'sync-bar', 'aria-label': 'Sync progress' });
   const syncDetail = h('div', { class: 'muted small' });
   const syncPanel = h('div', { class: 'list-empty sync-panel' }, syncLabel, syncBar, syncDetail);
-  const list = h('section', { class: 'list' }, listHead, scroller, h('div', { class: 'list-foot' }, listInfo, syncBtn));
+  // Stays until the next backup, unlike a toast
+  const backupInfo = h('div', { class: 'backup-info small', role: 'status' });
+  const transferInfo = h('div', { class: 'transfers small muted' });
+  const listFoot = h('div', { class: 'list-foot' }, h('div', { class: 'list-status' }, listInfo, backupInfo, transferInfo), syncBtn);
+  const list = h('section', { class: 'list' }, listHead, scroller, listFoot);
   const detail = h('section', { class: 'detail' });
   clear(root, h('div', { class: 'app' }, sidebar, list, detail));
 
@@ -130,6 +159,13 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
     } else {
       listInfo.textContent = `${filtered.length} item${filtered.length === 1 ? '' : 's'}`;
     }
+    // While a sync runs, its progress says more than the last result
+    const text = !progress && view.backup ? describeBackup(view.backup) : '';
+    if (backupInfo.textContent !== text) backupInfo.textContent = text;
+    backupInfo.title = text;
+    backupInfo.classList.toggle('error', !!view.backup?.error);
+    const times = !progress && view.backup ? describeTransfers(view.backup) : [];
+    transferInfo.replaceChildren(...times.map((t) => h('div', null, t)));
   };
 
   const renderProgress = () => {
@@ -151,6 +187,7 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
 
   const setView = (v: VaultView) => {
     view = v;
+    if (v.warnings.length) toast(v.warnings.join(' · '), 'error');
     renderSidebar();
     refilter();
     if (selected && !view.items.some((i) => i.id === selected)) showEmpty();
@@ -211,7 +248,7 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
         'div',
         { class: 'side-foot' },
         iconButton(Icons.key, 'Password generator', () => generatorDialog()),
-        iconButton(Icons.gear, 'Settings', () => settingsDialog(status, reroute)),
+        iconButton(Icons.gear, 'Settings', () => settingsDialog(status, reroute, view.backup)),
         iconButton(Icons.lock, 'Lock (Ctrl+L)', () => lockNow()),
       ),
     );
@@ -416,6 +453,8 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
               org && h('span', { class: 'chip' }, icon(Icons.building), org),
               d.deleted && h('span', { class: 'chip warn' }, 'In trash'),
               d.reprompt && h('span', { class: 'chip' }, icon(Icons.lock), 'Re-prompt'),
+              d.servers.length > 0 &&
+                h('span', { class: 'chip', title: d.servers.join(', ') }, d.servers.length > 1 ? 'On both servers' : `Only on ${d.servers[0]}`),
             ),
           ),
           h('div', { class: 'detail-actions' }, buttons),
@@ -515,7 +554,9 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
     try {
       const synced = await api.sync((p) => {
         // A late message must not bring the progress back
-        if (finished) return;
+        if (finished || closed) return;
+        // The quicker of two accounts is shown while the other downloads
+        if (p.stage === 'partial') return setView(p.view);
         progress = p;
         renderProgress();
       });
@@ -523,7 +564,7 @@ export function renderVault(root: HTMLElement, status: Status, reroute: () => vo
       progress = null;
       if (closed) return;
       setView(synced);
-      if (!quiet) toast('Vault synced');
+      if (!quiet && !synced.warnings.length) toast('Vault synced');
     } catch (e) {
       // For example: locked while downloading
       if (closed) return;

@@ -10,6 +10,7 @@ Litewarden is an independent alternative to the official [Bitwarden desktop clie
 - Master password login with PBKDF2-SHA256 or Argon2id, plus personal API key login
 - Log in with a passkey from Windows Hello, a security key or your phone via QR code (Windows only); see [Passkey login](#passkey-login)
 - Two-step login: authenticator app, email and YubiKey OTP, with "remember this device"; new-device email verification
+- [Two accounts backing each other up](#two-accounts), for example bitwarden.com and your own Vaultwarden
 - Offline unlock from an encrypted local cache, auto-lock after inactivity, lock with Ctrl+L
 - Browse logins, cards, identities, secure notes and SSH keys; filter by type, folder, organization, favorites and trash
 - Instant search over names, usernames and websites; a virtualised list handles vaults with thousands of items
@@ -32,6 +33,20 @@ Litewarden is an independent alternative to the official [Bitwarden desktop clie
 | Ctrl/Cmd+T | Copy TOTP code |
 | Ctrl/Cmd+N | New item |
 | Ctrl/Cmd+L | Lock |
+
+## Two accounts
+
+In Settings, **Add a second account for backup** signs in to another account, typically a Vaultwarden server next to bitwarden.com. The two are shown as one vault, and unlocking the first unlocks both.
+
+- **On sync**, whichever server answers first is shown at once; the other is added when it arrives.
+- **Backup:** after both have synced, items missing from one are copied to the other, in folders of the same name. Creating, editing, trashing, restoring and deleting is then done on both, and changes made elsewhere (web vault, phone) are carried over at the next sync.
+- **Nothing is destroyed by mirroring.** An item deleted for good elsewhere only moves to the other trash. If both copies changed, the newer wins and the older is kept as a separate "(conflict from …)" item. If most items vanish from one server at once, deletions are not copied.
+- **Status:** the bottom of the item list and Settings say when the last backup finished, or why it did not, and how many seconds each server's download and upload took.
+- **Not backed up:** organization items, attachments, Sends, and items Litewarden cannot decrypt.
+- **First run:** items that are identical on both are matched. Ones that differ in any way are both kept, so you may see near-duplicates if the accounts were filled separately.
+- **Security:** the second account's vault key is stored encrypted with the first account's, so the first account's master password protects both.
+- A server that is unreachable does not stop you reading the vault. Editing an item needs the server that holds the shown copy, normally the first one.
+- Removing the second account deletes nothing on either server.
 
 ## Passkey login
 
@@ -128,6 +143,7 @@ src-tauri/src/
   api.rs              Bitwarden REST client
   passkey/            WebAuthn login: protocol, Windows API, phone via QR code (hybrid/)
   vault.rs            account state, login, sync, item operations (UI-independent)
+  mirror.rs           two accounts shown as one and backing each other up
   quick_unlock/       unlock with Windows Hello or Touch ID
   commands.rs         Tauri commands, clipboard
   totp.rs generator.rs models.rs util.rs

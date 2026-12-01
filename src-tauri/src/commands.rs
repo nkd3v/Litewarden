@@ -13,16 +13,17 @@ use zeroize::Zeroizing;
 use crate::crypto::sha256_b64;
 use crate::error::{Error, Result};
 use crate::generator::{self, PasswordOptions};
+use crate::mirror::{Accounts, AccountsStatus};
 use crate::models::{EditItem, ItemDetail, VaultView};
 use crate::passkey::hybrid::{self, Bluetooth, PhoneAuthenticator, Progress};
 use crate::passkey::{self, PlatformAuthenticator};
 use crate::quick_unlock::{Protector, SystemProtector};
 use crate::totp::TotpCode;
 use crate::util::now_secs;
-use crate::vault::{self, LoginOutcome, LoginRequest, Settings, Status, SyncProgress, Vault};
+use crate::vault::{LoginOutcome, LoginRequest, Settings, SyncProgress};
 
 pub struct AppState {
-    pub vault: tokio::sync::Mutex<Vault>,
+    pub accounts: Accounts,
     pub clip: Arc<Clip>,
     pub last_activity: AtomicU64,
     /// Cancels the phone login in progress.
@@ -30,9 +31,9 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(vault: Vault) -> Self {
+    pub fn new(accounts: Accounts) -> Self {
         AppState {
-            vault: tokio::sync::Mutex::new(vault),
+            accounts,
             clip: Arc::new(Clip::default()),
             last_activity: AtomicU64::new(now_secs()),
             phone_login: Mutex::default(),
@@ -110,35 +111,63 @@ impl Clip {
 
 type S<'a> = State<'a, AppState>;
 
+async fn logged_in(st: &AppState, outcome: LoginOutcome) -> Result<LoginOutcome> {
+    st.accounts.after_login(&outcome).await?;
+    Ok(outcome)
+}
+
+/// The login screen signs in to a second account, kept as a backup of the first.
 #[tauri::command]
-pub async fn status(st: S<'_>) -> Result<Status> {
+pub async fn add_account(st: S<'_>) -> Result<()> {
+    st.touch();
+    st.accounts.begin_add().await
+}
+
+#[tauri::command]
+pub async fn cancel_add_account(st: S<'_>) -> Result<()> {
+    st.accounts.cancel_add().await
+}
+
+#[tauri::command]
+pub async fn remove_second_account(st: S<'_>) -> Result<()> {
+    st.touch();
+    st.accounts.remove_second().await
+}
+
+#[tauri::command]
+pub async fn status(st: S<'_>) -> Result<AccountsStatus> {
     // The UI asks this when it starts over, for example after a reload. A phone
-    // login it no longer shows must not keep the vault busy.
+    // login it no longer shows must not keep the vault busy, and a second
+    // account it no longer asks about is not being added.
     st.phone_login().take();
-    Ok(st.vault.lock().await.status())
+    st.accounts.cancel_add().await?;
+    Ok(st.accounts.status().await)
 }
 
 #[tauri::command]
 pub async fn login(st: S<'_>, request: LoginRequest) -> Result<LoginOutcome> {
     st.touch();
-    st.vault.lock().await.login(request).await
+    let outcome = st.accounts.login_target().lock().await.login(request).await?;
+    logged_in(&st, outcome).await
 }
 
 #[tauri::command]
 pub async fn login_two_factor(st: S<'_>, provider: u8, code: String, remember: bool) -> Result<LoginOutcome> {
     st.touch();
-    st.vault.lock().await.login_two_factor(provider, &code, remember).await
+    let outcome = st.accounts.login_target().lock().await.login_two_factor(provider, &code, remember).await?;
+    logged_in(&st, outcome).await
 }
 
 #[tauri::command]
 pub async fn login_new_device(st: S<'_>, otp: String) -> Result<LoginOutcome> {
     st.touch();
-    st.vault.lock().await.login_new_device(&otp).await
+    let outcome = st.accounts.login_target().lock().await.login_new_device(&otp).await?;
+    logged_in(&st, outcome).await
 }
 
 #[tauri::command]
 pub async fn send_two_factor_email(st: S<'_>) -> Result<()> {
-    st.vault.lock().await.send_two_factor_email().await
+    st.accounts.login_target().lock().await.send_two_factor_email().await
 }
 
 #[tauri::command]
@@ -150,7 +179,8 @@ pub fn passkey_available() -> bool {
 pub async fn login_passkey(window: WebviewWindow, st: S<'_>, server: String) -> Result<LoginOutcome> {
     st.touch();
     let authenticator = PlatformAuthenticator::new(&window)?;
-    st.vault.lock().await.login_passkey(&server, authenticator).await
+    let outcome = st.accounts.login_target().lock().await.login_passkey(&server, authenticator).await?;
+    logged_in(&st, outcome).await
 }
 
 #[tauri::command]
@@ -169,7 +199,8 @@ pub async fn login_passkey_phone(st: S<'_>, server: String, progress: Channel<Pr
     let authenticator = PhoneAuthenticator::new(Bluetooth, cancelled, move |p| {
         let _ = progress.send(p);
     });
-    st.vault.lock().await.login_passkey(&server, authenticator).await
+    let outcome = st.accounts.login_target().lock().await.login_passkey(&server, authenticator).await?;
+    logged_in(&st, outcome).await
 }
 
 /// Does not wait for the vault, which a pending phone login holds.
@@ -184,14 +215,17 @@ pub fn cancel_passkey_phone(st: S<'_>) {
 pub async fn login_passkey_password(st: S<'_>, password: String) -> Result<()> {
     let password = Zeroizing::new(password);
     st.touch();
-    st.vault.lock().await.login_passkey_password(&password).await
+    st.accounts.login_target().lock().await.login_passkey_password(&password).await?;
+    st.accounts.after_login(&LoginOutcome::Success).await
 }
 
 #[tauri::command]
 pub async fn unlock(st: S<'_>, password: String) -> Result<()> {
     let password = Zeroizing::new(password);
     st.touch();
-    st.vault.lock().await.unlock(&password).await
+    st.accounts.first().lock().await.unlock(&password).await?;
+    st.accounts.open_second().await;
+    Ok(())
 }
 
 /// Runs a call that may wait on a system dialog away from the async threads.
@@ -209,7 +243,7 @@ pub async fn quick_unlock_name() -> Result<Option<&'static str>> {
 pub async fn enable_quick_unlock(st: S<'_>) -> Result<()> {
     st.touch();
     let (id, key) = {
-        let v = st.vault.lock().await;
+        let v = st.accounts.first().lock().await;
         (v.device_id().to_string(), v.user_key_bytes()?)
     };
     let (key, stored) = system(move |p| {
@@ -218,14 +252,14 @@ pub async fn enable_quick_unlock(st: S<'_>) -> Result<()> {
     })
     .await?;
     st.touch();
-    st.vault.lock().await.enable_quick_unlock(&key, stored?)
+    st.accounts.first().lock().await.enable_quick_unlock(&key, stored?)
 }
 
 #[tauri::command]
 pub async fn disable_quick_unlock(st: S<'_>) -> Result<()> {
     st.touch();
     let id = {
-        let mut v = st.vault.lock().await;
+        let mut v = st.accounts.first().lock().await;
         v.disable_quick_unlock()?;
         v.device_id().to_string()
     };
@@ -236,29 +270,30 @@ pub async fn disable_quick_unlock(st: S<'_>) -> Result<()> {
 pub async fn quick_unlock(st: S<'_>) -> Result<()> {
     st.touch();
     let (id, stored) = {
-        let v = st.vault.lock().await;
+        let v = st.accounts.first().lock().await;
         (v.device_id().to_string(), v.quick_unlock_data()?)
     };
     let key = system(move |p| p.unprotect(&id, &stored)).await??;
     st.touch();
-    st.vault.lock().await.unlock_with_user_key(&key)
+    st.accounts.first().lock().await.unlock_with_user_key(&key)?;
+    st.accounts.open_second().await;
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn lock(st: S<'_>) -> Result<()> {
-    st.vault.lock().await.lock();
+    st.accounts.lock().await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn logout(st: S<'_>) -> Result<()> {
-    let id = {
-        let mut v = st.vault.lock().await;
-        let enabled = v.status().quick_unlock;
-        v.logout()?;
-        enabled.then(|| v.device_id().to_string())
+    let (id, enabled) = {
+        let v = st.accounts.first().lock().await;
+        (v.device_id().to_string(), v.status().quick_unlock)
     };
-    if let Some(id) = id {
+    st.accounts.logout().await?;
+    if enabled {
         system(move |p| p.remove(&id)).await?;
     }
     Ok(())
@@ -270,84 +305,82 @@ pub async fn sync(st: S<'_>, progress: Channel<SyncProgress>) -> Result<VaultVie
     let mut report = move |p| {
         let _ = progress.send(p);
     };
-    vault::sync_shared(&st.vault, &mut report).await
+    st.accounts.sync(&mut report).await
 }
 
 #[tauri::command]
 pub async fn vault_view(st: S<'_>) -> Result<VaultView> {
     st.touch();
-    st.vault.lock().await.view()
+    st.accounts.report().await
 }
 
 #[tauri::command]
 pub async fn item_detail(st: S<'_>, id: String) -> Result<ItemDetail> {
     st.touch();
-    st.vault.lock().await.detail(&id)
+    st.accounts.detail(&id).await
 }
 
 #[tauri::command]
 pub async fn reveal_field(st: S<'_>, id: String, field: String) -> Result<String> {
     st.touch();
-    Ok(st.vault.lock().await.field_value(&id, &field)?.to_string())
+    Ok(st.accounts.field_value(&id, &field).await?.to_string())
 }
 
 #[tauri::command]
 pub async fn copy_field(st: S<'_>, id: String, field: String) -> Result<()> {
     st.touch();
-    let (value, secs) = {
-        let v = st.vault.lock().await;
-        (v.field_value(&id, &field)?, v.settings().clipboard_seconds)
-    };
+    let value = st.accounts.field_value(&id, &field).await?;
+    let secs = st.accounts.first().lock().await.settings().clipboard_seconds;
     st.clip.copy(&value, secs)
 }
 
 #[tauri::command]
 pub async fn copy_text(st: S<'_>, text: String) -> Result<()> {
     let text = Zeroizing::new(text);
-    let secs = st.vault.lock().await.settings().clipboard_seconds;
+    let secs = st.accounts.first().lock().await.settings().clipboard_seconds;
     st.clip.copy(&text, secs)
 }
 
 #[tauri::command]
 pub async fn get_totp(st: S<'_>, id: String) -> Result<TotpCode> {
-    st.vault.lock().await.totp(&id)
+    st.accounts.totp(&id).await
 }
 
 #[tauri::command]
 pub async fn unlock_reprompt(st: S<'_>, id: String, password: String) -> Result<()> {
     let password = Zeroizing::new(password);
     st.touch();
-    st.vault.lock().await.unlock_reprompt(&id, &password).await
+    st.accounts.unlock_reprompt(&id, &password).await
 }
 
 #[tauri::command]
 pub async fn edit_item(st: S<'_>, id: String) -> Result<EditItem> {
     st.touch();
-    st.vault.lock().await.edit_data(&id)
+    st.accounts.edit_data(&id).await
 }
 
 #[tauri::command]
 pub async fn save_item(st: S<'_>, item: EditItem) -> Result<String> {
     st.touch();
-    st.vault.lock().await.save_item(item).await
+    st.accounts.save_item(item).await
 }
 
 #[tauri::command]
 pub async fn delete_item(st: S<'_>, id: String, permanent: bool) -> Result<()> {
     st.touch();
-    st.vault.lock().await.delete_item(&id, permanent).await
+    st.accounts.delete_item(&id, permanent).await
 }
 
 #[tauri::command]
 pub async fn restore_item(st: S<'_>, id: String) -> Result<()> {
     st.touch();
-    st.vault.lock().await.restore_item(&id).await
+    st.accounts.restore_item(&id).await
 }
 
 #[tauri::command]
 pub async fn create_folder(st: S<'_>, name: String) -> Result<String> {
     st.touch();
-    st.vault.lock().await.create_folder(&name).await
+    st.accounts.create_folder(&name).await
 }
 
 #[tauri::command]
@@ -357,7 +390,7 @@ pub fn generate_password(options: PasswordOptions) -> Result<String> {
 
 #[tauri::command]
 pub async fn save_settings(st: S<'_>, settings: Settings) -> Result<()> {
-    st.vault.lock().await.set_settings(settings)
+    st.accounts.first().lock().await.set_settings(settings)
 }
 
 #[tauri::command]
