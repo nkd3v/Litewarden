@@ -32,6 +32,8 @@ export type PhoneProgress =
 
 export type SyncProgress =
   | { stage: 'requesting' }
+  /** Nothing changed on the server since the last download. */
+  | { stage: 'unchanged' }
   /** Bytes received, of `total` if the server says. */
   | { stage: 'downloading'; received: number; total: number | null }
   | { stage: 'decrypting'; done: number; total: number }
@@ -65,7 +67,7 @@ export type VaultView = {
   backup?: Backup | null;
 };
 export type Backup = { error?: string | null; at: number; skipped: number; servers: Transfer[] };
-export type Transfer = { host: string; downloadMs?: number | null; uploadMs: number; uploaded: number };
+export type Transfer = { host: string; downloadMs?: number | null; unchanged: boolean; uploadMs: number; uploaded: number };
 export type RowKind = 'text' | 'password' | 'uri' | 'totp' | 'multiline' | 'boolean';
 export type Row = { key: string; label: string; value?: string | null; secret: boolean; kind: RowKind };
 export type ItemDetail = {

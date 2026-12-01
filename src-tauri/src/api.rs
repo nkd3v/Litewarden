@@ -263,6 +263,16 @@ impl Api {
         json_or_err(req.send().await?).await
     }
 
+    /// When anything in the account last changed, in milliseconds since 1970.
+    /// `None` if the server answers but does not say.
+    pub async fn revision_date(&self, token: &str) -> Result<Option<i64>> {
+        match self.call(Method::GET, "/accounts/revision-date", token, None).await {
+            Ok(v) => Ok(v.as_i64()),
+            Err(Error::Msg(_) | Error::Json(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// GET /sync. `progress` receives the bytes received so far and the size of
     /// the response, if the server says it.
     pub async fn sync(&self, token: &str, progress: &mut (dyn FnMut(u64, Option<u64>) + Send)) -> Result<Value> {

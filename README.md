@@ -34,6 +34,10 @@ Litewarden is an independent alternative to the official [Bitwarden desktop clie
 | Ctrl/Cmd+N | New item |
 | Ctrl/Cmd+L | Lock |
 
+## Syncing
+
+Unlocking shows the cached vault at once, then syncs. A sync, then or from the sync button, asks the server whether the account has changed and downloads the vault only if it has. The server cannot send single changes, so it is then downloaded whole.
+
 ## Two accounts
 
 In Settings, **Add a second account for backup** signs in to another account, typically a Vaultwarden server next to bitwarden.com. The two are shown as one vault, and unlocking the first unlocks both.

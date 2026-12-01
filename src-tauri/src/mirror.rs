@@ -619,10 +619,11 @@ impl Accounts {
         let (tx, mut rx) = mpsc::unbounded_channel::<(usize, Option<SyncProgress>)>();
         let download = |side: usize, tx: mpsc::UnboundedSender<(usize, Option<SyncProgress>)>| async move {
             // From asking until the last byte, leaving out the decrypting
-            let (mut asked, mut took) = (Instant::now(), None);
+            let (mut asked, mut took, mut unchanged) = (Instant::now(), None, false);
             let mut report = |p| {
                 match p {
-                    SyncProgress::Requesting => asked = Instant::now(),
+                    SyncProgress::Requesting => (asked, unchanged) = (Instant::now(), false),
+                    SyncProgress::Unchanged => unchanged = true,
                     SyncProgress::Downloading { .. } => took = Some(asked.elapsed().as_millis() as u64),
                     _ => {}
                 }
@@ -634,6 +635,7 @@ impl Accounts {
                 let transfer = &mut self.transfers()[side];
                 transfer.host = name;
                 transfer.download_ms = took.filter(|_| result.is_ok());
+                transfer.unchanged = unchanged && result.is_ok();
             }
             if result.is_ok() {
                 if let Ok(view) = self.view().await {

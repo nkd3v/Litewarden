@@ -53,7 +53,7 @@ const seconds = (ms: number) => `${(ms / 1000).toLocaleString(undefined, { minim
 /** How long each server's download and upload took, a line each. */
 export function describeTransfers(b: Backup): string[] {
   return b.servers.map((t) => {
-    const down = t.downloadMs == null ? 'download failed' : `download ${seconds(t.downloadMs)}`;
+    const down = t.unchanged ? 'unchanged' : t.downloadMs == null ? 'download failed' : `download ${seconds(t.downloadMs)}`;
     const up = t.uploadMs || t.uploaded ? `upload ${seconds(t.uploadMs)} (${t.uploaded.toLocaleString()})` : 'nothing to upload';
     return `${t.host}: ${down}, ${up}`;
   });
@@ -66,6 +66,8 @@ function describeSync(p: Exclude<SyncProgress, { stage: 'partial' }>): { label: 
   switch (p.stage) {
     case 'requesting':
       return { label: 'Contacting server…', detail: '' };
+    case 'unchanged':
+      return { label: 'Up to date', detail: '' };
     case 'downloading':
       return {
         label: 'Downloading vault…',

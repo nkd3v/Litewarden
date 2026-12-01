@@ -162,8 +162,10 @@ pub struct Backup {
 #[serde(rename_all = "camelCase")]
 pub struct Transfer {
     pub host: String,
-    /// The last sync's download. `None`: it did not arrive.
+    /// The last sync's download. `None`: it did not arrive, or was not needed.
     pub download_ms: Option<u64>,
+    /// The last sync found nothing new to download.
+    pub unchanged: bool,
     /// Time spent writing to this server in the last backup.
     pub upload_ms: u64,
     /// Changes written to it in that time.

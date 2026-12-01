@@ -49,6 +49,11 @@ struct Mock {
     /// Everything fails, as when the server is unreachable.
     down: bool,
     created: u32,
+    /// The account's revision date.
+    changed: i64,
+    /// The server cannot say when the account changed.
+    no_revision: bool,
+    syncs: u32,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -139,7 +144,14 @@ fn route(m: &mut Mock, method: &str, path: &str, headers: &HashMap<String, Strin
     if headers.get("authorization").map(String::as_str) != Some(&format!("Bearer {}", m.access)) {
         return (401, Value::Null);
     }
+    if method != "GET" {
+        m.changed += 1;
+    }
+    if path == "/api/sync?excludeDomains=true" {
+        m.syncs += 1;
+    }
     match (method, path) {
+        ("GET", "/api/accounts/revision-date") if !m.no_revision => (200, m.changed.into()),
         ("GET", "/api/sync?excludeDomains=true") => (
             200,
             json!({
@@ -283,6 +295,9 @@ fn setup() -> (Shared, String) {
         sync_delay_ms: 0,
         down: false,
         created: 0,
+        changed: 1_700_000_000_000,
+        no_revision: false,
+        syncs: 0,
     };
     let state = Arc::new(Mutex::new(mock));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -572,7 +587,11 @@ async fn vault_stays_usable_during_a_slow_sync() {
     v.sync().await.unwrap();
     let vault = Arc::new(tokio::sync::Mutex::new(v));
     let slow_sync = || {
-        mock.lock().unwrap().sync_delay_ms = 1500;
+        {
+            let mut m = mock.lock().unwrap();
+            m.sync_delay_ms = 1500;
+            m.changed += 1;
+        }
         let vault = vault.clone();
         tokio::spawn(async move { sync_shared(&vault, &mut |_| {}).await })
     };
@@ -597,6 +616,46 @@ async fn vault_stays_usable_during_a_slow_sync() {
     tokio::time::timeout(soon, vault.lock()).await.expect("sync holds the vault").lock();
     assert!(matches!(sync.await.unwrap(), Err(Error::Locked)));
     assert!(!vault.lock().await.is_unlocked());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// How many downloads a sync made, and whether it said nothing had changed.
+async fn counted_sync(mock: &Shared, vault: &tokio::sync::Mutex<Vault>) -> (u32, bool) {
+    let before = mock.lock().unwrap().syncs;
+    let mut unchanged = false;
+    let view = sync_shared(vault, &mut |p| unchanged |= p == SyncProgress::Unchanged).await.unwrap();
+    assert_eq!(view.items.len(), 4);
+    (mock.lock().unwrap().syncs - before, unchanged)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_downloads_only_what_changed() {
+    let (mock, server) = setup();
+    let (mut v, dir) = new_vault();
+    assert_eq!(v.login_passkey(&server, FakeKey { prf: Some(PRF), ..Default::default() }).await.unwrap(), LoginOutcome::Success);
+    let vault = tokio::sync::Mutex::new(v);
+        assert_eq!(counted_sync(&mock, &vault).await, (1, false), "nothing cached yet");
+    assert_eq!(counted_sync(&mock, &vault).await, (0, true));
+
+    // The revision is remembered across restarts
+    let mut v = Vault::load(dir.clone()).unwrap();
+    v.unlock(PASSWORD).await.unwrap();
+    let vault = tokio::sync::Mutex::new(v);
+    assert_eq!(counted_sync(&mock, &vault).await, (0, true));
+
+    // A change made elsewhere
+    mock.lock().unwrap().changed += 1;
+    assert_eq!(counted_sync(&mock, &vault).await, (1, false));
+
+    // A change made here, which the cache only approximates
+    vault.lock().await.delete_item("c2", false).await.unwrap();
+    assert_eq!(counted_sync(&mock, &vault).await, (1, false));
+    assert_eq!(counted_sync(&mock, &vault).await, (0, true));
+
+    // A server that cannot say is downloaded from every time
+    mock.lock().unwrap().no_revision = true;
+    assert_eq!(counted_sync(&mock, &vault).await, (1, false));
+    assert_eq!(counted_sync(&mock, &vault).await, (1, false));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -741,6 +800,14 @@ async fn two_accounts_back_each_other_up() {
     assert!(accounts.report().await.unwrap().backup.unwrap().error.is_some());
     second.lock().unwrap().down = false;
     assert!(accounts.sync(&mut |_| {}).await.unwrap().backup.unwrap().error.is_none());
+
+    // With nothing new on either, neither is downloaded and they still count as synced
+    let downloads = || (first.lock().unwrap().syncs, second.lock().unwrap().syncs);
+    accounts.sync(&mut |_| {}).await.unwrap();
+    let before = downloads();
+    let backup = accounts.sync(&mut |_| {}).await.unwrap().backup.unwrap();
+    assert_eq!(downloads(), before);
+    assert!(backup.error.is_none() && backup.servers.iter().all(|s| s.unchanged && s.download_ms.is_none()), "{backup:?}");
 
     // Removing the second account leaves both servers as they are
     accounts.remove_second().await.unwrap();

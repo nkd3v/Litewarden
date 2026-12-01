@@ -85,6 +85,8 @@ struct Tokens {
 pub enum SyncProgress {
     /// Waiting for the server, which may take a while to assemble a large vault.
     Requesting,
+    /// Nothing changed on the server since the last download.
+    Unchanged,
     /// Bytes received, of `total` if the server says.
     Downloading { received: u64, total: Option<u64> },
     /// Items decrypted so far.
@@ -103,6 +105,9 @@ struct Cache {
     folders: Vec<Value>,
     ciphers: Vec<Value>,
     last_sync: u64,
+    /// The account's revision date when this was downloaded. Local changes
+    /// leave it as it was, so the next sync downloads what the server made of them.
+    revision: Option<i64>,
 }
 
 struct Session {
@@ -128,16 +133,33 @@ pub struct SyncRequest {
     token: String,
     session: u64,
     edits: u64,
+    /// The revision of the cache. `None`: download whatever the server says.
+    known: Option<i64>,
+}
+
+/// What a [`SyncRequest`] brought back.
+pub struct Download {
+    revision: Option<i64>,
+    /// `None`: the cache is up to date.
+    raw: Option<Value>,
 }
 
 impl SyncRequest {
-    pub async fn download(&self, progress: &mut (dyn FnMut(SyncProgress) + Send)) -> Result<Value> {
-        self.api.sync(&self.token, &mut |received, total| progress(SyncProgress::Downloading { received, total })).await
+    pub async fn download(&self, progress: &mut (dyn FnMut(SyncProgress) + Send)) -> Result<Download> {
+        // Asked first: a change made during the download shows up next time
+        let revision = self.api.revision_date(&self.token).await?;
+        if revision.is_some() && revision == self.known {
+            progress(SyncProgress::Unchanged);
+            return Ok(Download { revision, raw: None });
+        }
+        let raw = self.api.sync(&self.token, &mut |received, total| progress(SyncProgress::Downloading { received, total })).await?;
+        Ok(Download { revision, raw: Some(raw) })
     }
 }
 
 /// Sync a shared vault, holding it only before and after the download, which
 /// can take minutes. Locking, settings and everything else must not wait for it.
+/// Nothing is downloaded if the account has not changed.
 pub async fn sync_shared(vault: &tokio::sync::Mutex<Vault>, progress: &mut (dyn FnMut(SyncProgress) + Send)) -> Result<VaultView> {
     let mut refresh = false;
     // Again if the token was rejected, or items changed during the download
@@ -145,14 +167,14 @@ pub async fn sync_shared(vault: &tokio::sync::Mutex<Vault>, progress: &mut (dyn 
         progress(SyncProgress::Requesting);
         let request = vault.lock().await.begin_sync(refresh).await?;
         refresh = false;
-        let raw = match request.download(progress).await {
+        let download = match request.download(progress).await {
             Err(Error::Unauthorized) => {
                 refresh = true;
                 continue;
             }
             r => r?,
         };
-        if let Some(view) = vault.lock().await.finish_sync(request, raw, progress)? {
+        if let Some(view) = vault.lock().await.finish_sync(request, download, progress)? {
             return Ok(view);
         }
     }
@@ -914,37 +936,43 @@ impl Vault {
         }
     }
 
-    /// Sync while holding the vault. A shared vault uses [`sync_shared`].
+    /// Download everything while holding the vault. A shared vault uses [`sync_shared`].
     pub async fn sync(&mut self) -> Result<VaultView> {
         let mut request = self.begin_sync(false).await?;
-        let raw = match request.download(&mut |_| {}).await {
+        request.known = None;
+        let download = match request.download(&mut |_| {}).await {
             Err(Error::Unauthorized) => {
                 request = self.begin_sync(true).await?;
+                request.known = None;
                 request.download(&mut |_| {}).await?
             }
             r => r?,
         };
-        self.finish_sync(request, raw, &mut |_| {})?.ok_or_else(|| Error::msg("The vault changed during the sync"))
+        self.finish_sync(request, download, &mut |_| {})?.ok_or_else(|| Error::msg("The vault changed during the sync"))
     }
 
     pub async fn begin_sync(&mut self, refresh: bool) -> Result<SyncRequest> {
         let api = Api::new(&self.account()?.server);
         let token = if refresh { self.refresh_tokens().await? } else { self.access_token().await? };
         let s = self.session()?;
-        Ok(SyncRequest { api, token, session: s.id, edits: s.edits })
+        Ok(SyncRequest { api, token, session: s.id, edits: s.edits, known: s.cache.revision })
     }
 
     /// Apply a downloaded sync. `None` if items changed since the request, as
     /// the download may predate the change.
-    pub fn finish_sync(&mut self, request: SyncRequest, raw: Value, progress: &mut (dyn FnMut(SyncProgress) + Send)) -> Result<Option<VaultView>> {
+    pub fn finish_sync(&mut self, request: SyncRequest, download: Download, progress: &mut (dyn FnMut(SyncProgress) + Send)) -> Result<Option<VaultView>> {
         // Locked, or logged in again, while downloading
         let s = self.session.as_ref().filter(|s| s.id == request.session).ok_or(Error::Locked)?;
         if s.edits != request.edits {
             return Ok(None);
         }
+        let Some(raw) = download.raw else {
+            self.session_mut()?.cache.last_sync = now_secs();
+            return self.view().map(Some);
+        };
         let raw = camelize(raw);
         let take = |k: &str| raw.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
-        let cache = Cache { profile: raw.get("profile").cloned().unwrap_or(Value::Null), folders: take("folders"), ciphers: take("ciphers"), last_sync: now_secs() };
+        let cache = Cache { profile: raw.get("profile").cloned().unwrap_or(Value::Null), folders: take("folders"), ciphers: take("ciphers"), last_sync: now_secs(), revision: download.revision };
         if let Some(acc) = self.state.account.as_mut() {
             if let Some(k) = cache.profile.get("key").and_then(Value::as_str) {
                 acc.user_key = k.to_string();

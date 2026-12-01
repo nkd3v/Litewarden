@@ -60,8 +60,8 @@ function rows(it: Item): Row[] {
 
 const summary = ({ fields: _f, notes: _n, revisionDate: _r, ...s }: Item): ItemSummary => s;
 const viewOf = () => ({ items: items.map(summary).sort((a, b) => a.name.localeCompare(b.name)), folders, organizations, lastSync: Date.now() / 1000, warnings: [], backup: second && { error: null, at: Date.now() / 1000, skipped: 0, servers: [
-  { host: 'vault.bitwarden.com', downloadMs: 3240, uploadMs: 0, uploaded: 0 },
-  { host: 'vault.example.com', downloadMs: 410, uploadMs: 84_300, uploaded: 1101 },
+  { host: 'vault.bitwarden.com', downloadMs: 3240, unchanged: false, uploadMs: 0, uploaded: 0 },
+  { host: 'vault.example.com', downloadMs: 410, unchanged: false, uploadMs: 84_300, uploaded: 1101 },
 ] } });
 const finishLogin = () => {
   if (adding) second = { email: 'alice@example.com', server: 'https://vault.example.com', unlocked: true };
